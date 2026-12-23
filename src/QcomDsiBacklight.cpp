@@ -478,9 +478,9 @@ extern "C" void qcom_dsi_backlight_start(void) {
 }
 
 extern "C" void qcom_dsi_backlight_probe(void) {
-    unsigned enabled = 0u;
-    const bool asked = PE_parse_boot_argn("backlight", &enabled, sizeof(enabled));
-    if (!asked || enabled != 1u || native_backlight_stats[0]) return;
+    unsigned enabled = 1u;
+    (void)PE_parse_boot_argn("backlight", &enabled, sizeof(enabled));
+    if (enabled != 1u || native_backlight_stats[0]) return;
     void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
     if (!handle) {
         native_backlight_stats[9] = -12;

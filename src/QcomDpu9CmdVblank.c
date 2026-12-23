@@ -293,7 +293,7 @@ void qcom_dpu9_cmd_vblank_probe(void)
     if (__atomic_load_n(&g_kernel_vb, __ATOMIC_ACQUIRE) != NULL) {
         return;
     }
-    unsigned enabled = 0u;
+    unsigned enabled = 1u;
     (void)PE_parse_boot_argn("dpu-vblank", &enabled, sizeof(enabled));
     if (enabled == 0u || !&armcpu_spi_attach) {
         return;
