@@ -962,11 +962,12 @@ void qcom_dpu9_fuxi_backend_probe(void) {
 #ifndef QCOM_DPU9_FUXI_HOST_TEST
     unsigned enabled = 1u;
     if (PE_parse_boot_argn("dpu9", &enabled, sizeof(enabled)) && enabled == 0u) return;
-    unsigned scanout = 0u;
-    if (!PE_parse_boot_argn("dpu-scanout", &scanout, sizeof(scanout)) || scanout < 2u) return;
+    unsigned scanout = 2u;
+    (void)PE_parse_boot_argn("dpu-scanout", &scanout, sizeof(scanout));
+    if (scanout < 2u) return;
     if (!gUbwcLock) gUbwcLock = IOLockAlloc();
-    unsigned ubwcMode = 0u;
-    if (PE_parse_boot_argn("dpu-ubwc", &ubwcMode, sizeof(ubwcMode)) && ubwcMode <= 2u) {
+    unsigned ubwcMode = 2u;
+    if (!PE_parse_boot_argn("dpu-ubwc", &ubwcMode, sizeof(ubwcMode)) || ubwcMode <= 2u) {
         __atomic_store_n(&native_dpu9_ubwc_mode, int32_t(ubwcMode), __ATOMIC_RELEASE);
     }
     qcom_dpu9_cmd_vblank_probe();
