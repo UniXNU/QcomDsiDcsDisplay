@@ -159,19 +159,32 @@ void qcom_dpu9_cmd_vblank_arm(qcom_dpu9_cmd_vblank_t *vb, bool enable)
     }
 }
 
-void qcom_dpu9_cmd_vblank_suspend(qcom_dpu9_cmd_vblank_t *vb)
+void qcom_dpu9_cmd_vblank_suspend_te(qcom_dpu9_cmd_vblank_t *vb, bool reset_te)
 {
     if (!vb || !vb->enabled) {
         return;
     }
+    if (reset_te) {
+        __atomic_store_n(&vb->te_reset_pending, 1u, __ATOMIC_RELEASE);
+    }
     __atomic_store_n(&vb->suspended, 1u, __ATOMIC_RELEASE);
     vblank_apply_hw(vb, false);
+}
+
+void qcom_dpu9_cmd_vblank_suspend(qcom_dpu9_cmd_vblank_t *vb)
+{
+    qcom_dpu9_cmd_vblank_suspend_te(vb, false);
 }
 
 void qcom_dpu9_cmd_vblank_resume(qcom_dpu9_cmd_vblank_t *vb)
 {
     if (!vb || !vb->enabled) {
         return;
+    }
+    /* After panel Sleep In, INTF_1 TE state is lost; reprogram locked 120 Hz TE before unmasking IRQ. */
+    if (__atomic_exchange_n(&vb->te_reset_pending, 0u, __ATOMIC_ACQ_REL) != 0u) {
+        (void)qcom_dpu9_cmd_te_program_120hz(vb, QCOM_E6_PANEL_HEIGHT, QCOM_E6_VTOTAL,
+                                             QCOM_E6_TE_PIN_SELECT);
     }
     __atomic_store_n(&vb->suspended, 0u, __ATOMIC_RELEASE);
     if (__atomic_load_n(&vb->armed, __ATOMIC_ACQUIRE) != 0u) {
@@ -364,6 +377,33 @@ void sheng_dpu_vblank_arm(bool enable)
             k->te_programmed = true;
         }
         qcom_dpu9_cmd_vblank_arm(&k->vb, enable);
+    }
+}
+
+void qcom_dpu9_cmd_vblank_kernel_suspend(bool reset_te)
+{
+    qcom_dpu9_kernel_vblank_t *k = __atomic_load_n(&g_kernel_vb, __ATOMIC_ACQUIRE);
+    if (!k) {
+        return;
+    }
+    if (reset_te) {
+        k->te_programmed = false;
+    }
+    qcom_dpu9_cmd_vblank_suspend_te(&k->vb, reset_te);
+}
+
+void qcom_dpu9_cmd_vblank_kernel_resume(void)
+{
+    qcom_dpu9_kernel_vblank_t *k = __atomic_load_n(&g_kernel_vb, __ATOMIC_ACQUIRE);
+    if (!k) {
+        return;
+    }
+    const bool reprogrammed = (__atomic_load_n(&k->vb.te_reset_pending, __ATOMIC_ACQUIRE) != 0u);
+    qcom_dpu9_cmd_vblank_resume(&k->vb);
+    if (reprogrammed) {
+        k->te_programmed = true;
+        IOLog("qcom-dpu9-vblank: INTF_1 CMD-mode 120 Hz TE reprogrammed on wake (vsync_cnt=%u)\n",
+              k->vb.te.vsync_count);
     }
 }
 

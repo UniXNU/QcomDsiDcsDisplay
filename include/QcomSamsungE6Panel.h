@@ -64,10 +64,16 @@ extern "C" {
 #define QCOM_DCS_SET_DISPLAY_ON         0x29u
 #define QCOM_DCS_SET_TEAR_ON            0x35u
 #define QCOM_DCS_SET_DISPLAY_BRIGHTNESS 0x51u
+#define QCOM_DCS_WRITE_CTRL_DISPLAY     0x53u
 
-/* Exact 8-command 120 Hz switch sequence + TE ON (9 commands total). */
+/* Samsung E6 CTRL_DISPLAY (0x53) smooth dimming values (MiCode m3_panel_common.dtsi). */
+#define QCOM_E6_CTRL_DIMMING_ON         0x28u
+#define QCOM_E6_CTRL_DIMMING_OFF        0x20u
+
+/* Exact 8-command 120 Hz switch sequence + TE ON (9 commands total), and 8-command off sequence. */
 #define QCOM_E6_120HZ_SWITCH_CMD_COUNT  8u
 #define QCOM_E6_120HZ_LOCK_CMD_COUNT    9u
+#define QCOM_E6_OFF_CMD_COUNT           8u
 
 typedef struct {
     qcom_dsi_cmd_dma_t *dma;
@@ -76,10 +82,12 @@ typedef struct {
     bool awake;
     bool deep_slept;
     bool locked_120hz;
+    bool dimming_enabled;
     uint32_t lock_120hz_count;
     uint32_t sleep_count;
     uint32_t wake_count;
     uint32_t brightness_writes;
+    uint32_t dimming_writes;
 } qcom_samsung_e6_panel_t;
 
 void qcom_e6_panel_init(qcom_samsung_e6_panel_t *panel, qcom_dsi_cmd_dma_t *dma, uint32_t max_dbv);
@@ -87,8 +95,14 @@ void qcom_e6_panel_init(qcom_samsung_e6_panel_t *panel, qcom_dsi_cmd_dma_t *dma,
 /* Returns the exact 8-command Samsung E6 120 Hz HS-mode DCS sequence table. */
 const qcom_dsi_dcs_cmd_t *qcom_e6_120hz_switch_cmds(size_t *out_count);
 
+/* Returns the exact 8-command Samsung E6 MiCode m3_panel_common.dtsi Display Off sequence. */
+const qcom_dsi_dcs_cmd_t *qcom_e6_off_cmds(size_t *out_count);
+
 /* Sends the 8-command 120 Hz HS-mode DCS sequence + DCS 35 00 (TE ON). */
 int qcom_e6_lock_120hz(qcom_samsung_e6_panel_t *panel);
+
+/* Enables or disables Samsung E6 smooth dimming via MIPI DCS 0x53 (0x28 ON / 0x20 OFF). */
+int qcom_e6_set_dimming(qcom_samsung_e6_panel_t *panel, bool enable);
 
 /* Perceptual curve mapping normalized [0..1000] -> [0x004..max_dbv] (0 -> 0). */
 uint32_t qcom_e6_brightness_to_dbv(uint32_t norm_0_1000, uint32_t max_dbv);
@@ -102,11 +116,16 @@ int qcom_e6_set_brightness(qcom_samsung_e6_panel_t *panel, uint32_t norm_0_1000)
 /* Sends raw 12-bit DBV over MIPI DCS 0x51 <hi> <lo> (0x000 allowed when asleep). */
 int qcom_e6_set_dbv(qcom_samsung_e6_panel_t *panel, uint32_t dbv);
 
-/* CMD-mode standby sleep: DCS 28 00 (Display Off) [+ optional 10 00 Sleep In]. */
+/* CMD-mode standby sleep: MiCode m3_panel_common.dtsi 8-cmd off sequence [+ optional 10 00 Sleep In]. */
 int qcom_e6_standby_sleep(qcom_samsung_e6_panel_t *panel, bool enter_sleep_in);
 
-/* CMD-mode standby wake: [11 00 Sleep Out] + 29 00 (Display On) + unconditional 120 Hz lock restore. */
+/* CMD-mode standby wake: [11 00 Sleep Out] + 29 00 (Display On) + 120 Hz lock + dimming/DBV restore. */
 int qcom_e6_standby_wake(qcom_samsung_e6_panel_t *panel);
+
+#if defined(KERNEL) || defined(XNU_KERNEL_PRIVATE)
+/* Unified kernel-wide Samsung E6 panel instance shared between DPU scanout and backlight. */
+qcom_samsung_e6_panel_t *qcom_e6_kernel_panel(void);
+#endif
 
 #ifdef __cplusplus
 }

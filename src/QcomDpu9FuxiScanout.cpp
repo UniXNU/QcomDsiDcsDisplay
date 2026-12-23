@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// SM8550 DPU 9.0 single-link CMD-mode scanout backend for Samsung E6 1080x2400 @ locked 120 Hz.
-// Provides UBWC 4.0/4.2 direct scanout (dpu-ubwc=2), VIG0 QSEED4 hardware downscale
-// (1206x2622 -> 1080x2400), CTL_0 fast-flip with CMD-mode kickoff, and 16 KiB CPU page-safe MMIO.
+// SM8550 DPU 9.0 single-LM CMD-mode multi-layer scanout backend for Xiaomi 13 (fuxi)
+// Samsung E6 1080x2400 @ locked 120 Hz.
+// Aligned with breezeczz/UniXNU-caihong (fef30ed58e) for SSPP/SmartDMA REC1,
+// LM_BLEND stages, CTL_LAYER_EXT4, BORDER_EN/LM_BORDER_COLOR, VIG0 QoS snapshot,
+// CSC10 + FP16 CP masks, QSEED4 pixel-center InitPhase + SW_PIX_EXT + half-res UV,
+// UBWC data+meta error clearing, and preparing/armed/shown scanout-busy handoff.
 
 #include <stdint.h>
 #include <stddef.h>
@@ -33,25 +36,66 @@
 
 namespace {
 
-constexpr uint8_t  kFuxiMixers          = 1u;
-constexpr uint32_t kCtlFlushLm0         = 1u << 6;
-constexpr uint32_t kSsppRec1SrcSize     = 0x0160u;
-constexpr uint32_t kSsppRec1OutSize     = 0x0164u;
-constexpr uint32_t kSsppRec1SrcXy       = 0x0168u;
-constexpr uint32_t kSsppRec1OutXy       = 0x016cu;
-constexpr uint32_t kSsppMultirectOp     = 0x0158u;
-constexpr uint32_t kQseed4InitPhaseX    = 0x0a90u;
-constexpr uint32_t kQseed4InitPhaseY    = 0x0a94u;
-constexpr uint32_t kQseed4InitPhaseUVX  = 0x0a98u;
-constexpr uint32_t kQseed4InitPhaseUVY  = 0x0a9cu;
-constexpr uint32_t kQseed4PhaseStepX    = 0x0a10u;
-constexpr uint32_t kQseed4PhaseStepY    = 0x0a14u;
-constexpr uint32_t kQseed4PhaseStepUVX  = 0x0a18u;
-constexpr uint32_t kQseed4PhaseStepUVY  = 0x0a1cu;
-constexpr uint32_t kQseed4Preload       = 0x0a20u;
-constexpr uint32_t kQseed4SrcSizeY      = 0x0a40u;
-constexpr uint32_t kQseed4SrcSizeUV     = 0x0a44u;
-constexpr uint32_t kQseed4OutSize       = 0x0a48u;
+constexpr uint8_t  kFuxiMixers              = 1u;
+constexpr uint32_t kCtlFlushLm0             = 1u << 6;
+constexpr uint32_t kCtlLayerExt4            = QCOM_DPU9_CTL_LAYER_EXT4; // +0x00b8 (DMA4/DMA5)
+constexpr uint32_t kCtlBorderEn             = QCOM_DPU9_CTL_BORDER_EN;  // BIT(24)
+
+/* LM_0 blend stages 3..10 (CTL stages 5..12): premultiplied BGRA alpha-over (PadDpuScanout.inc:2168). */
+constexpr uint32_t kLmBlendBase             = 0x0020u;
+constexpr uint32_t kLmBlendStride           = 0x0018u;
+constexpr uint32_t kLmBlendOpOffset         = 0x0000u;
+constexpr uint32_t kLmBlendConstAlphaOffset = 0x0004u;
+constexpr uint32_t kLmBlendOpPremul         = 0x00000600u;
+constexpr uint32_t kLmBlendConstAlphaPremul = 0x00ff0000u;
+constexpr unsigned kLmBlendStageFirst       = 3u;  // CTL stage 5 (base layer 0)
+constexpr unsigned kLmBlendStageEnd         = 11u; // exclusive (covers stages 3..10 / CTL 5..12)
+
+/* SSPP SmartDMA v2.5 REC1 & Multi-Rect offsets (sde_hw_sspp.c / PadDpuScanout.inc:2709-2718). */
+constexpr uint32_t kSsppRec1OutSize         = QCOM_DPU9_SSPP_REC1_OUT_SIZE;    // 0x0160
+constexpr uint32_t kSsppRec1OutXy           = QCOM_DPU9_SSPP_REC1_OUT_XY;      // 0x0164
+constexpr uint32_t kSsppRec1SrcXy           = QCOM_DPU9_SSPP_REC1_SRC_XY;      // 0x0168
+constexpr uint32_t kSsppRec1SrcSize         = QCOM_DPU9_SSPP_REC1_SRC_SIZE;    // 0x016c
+constexpr uint32_t kSsppMultirectOp         = QCOM_DPU9_SSPP_MULTIRECT_OP;     // 0x0170
+constexpr uint32_t kSsppRec1SrcFormat       = QCOM_DPU9_SSPP_REC1_SRC_FMT;     // 0x0174
+constexpr uint32_t kSsppRec1UnpackPat       = QCOM_DPU9_SSPP_REC1_UNPACK_PAT;  // 0x0178
+constexpr uint32_t kSsppRec1SrcOpMode       = QCOM_DPU9_SSPP_REC1_SRC_OP_MODE; // 0x017c
+constexpr uint32_t kSsppMultirectParallel   = 0x3u; // EN | PARALLEL
+constexpr uint32_t kSsppMultirectTimeMx     = 0x7u; // EN | TIME_MX
+
+/* SSPP QoS / LUT / CDP / CLK / auxiliary init offsets (PadDpuScanout.inc:2138-2161). */
+constexpr uint32_t kSsppConstColor          = 0x003cu;
+constexpr uint32_t kSsppExclRec             = 0x0040u;
+constexpr uint32_t kSsppDangerLut           = 0x0060u;
+constexpr uint32_t kSsppSafeLut             = 0x0064u;
+constexpr uint32_t kSsppQosCtrl             = 0x006cu;
+constexpr uint32_t kSsppCreqLut0            = 0x0074u;
+constexpr uint32_t kSsppCreqLut1            = 0x0078u;
+constexpr uint32_t kSsppUbwcStatsCtrl       = 0x007cu;
+constexpr uint32_t kSsppSysCache            = 0x00b4u;
+constexpr uint32_t kSsppUbwcMetaErrStatus   = QCOM_DPU9_SSPP_UBWC_META_ERR; // 0x012c
+constexpr uint32_t kSsppClkCtrl             = 0x0330u;
+
+/* SSPP CSC10 sub-block offsets (PadDpuVideo.inc:77-90). */
+constexpr uint32_t kSsppCsc10PreClampBase   = 0x1a18u;
+constexpr uint32_t kSsppCsc10PostClampBase  = 0x1a24u;
+constexpr uint32_t kSsppCsc10PreBiasBase    = 0x1a30u;
+constexpr uint32_t kSsppCsc10PostBiasBase   = 0x1a3cu;
+constexpr uint32_t kSsppVideoUnpackPat      = 0x00000201u;
+
+/* QSEED4 v3.2 offsets (pipe-relative, PadDpuScanout.inc:2646-2664). */
+constexpr uint32_t kQseed4PhaseStepX        = 0x0a10u;
+constexpr uint32_t kQseed4PhaseStepY        = 0x0a14u;
+constexpr uint32_t kQseed4PhaseStepUVX      = 0x0a18u;
+constexpr uint32_t kQseed4PhaseStepUVY      = 0x0a1cu;
+constexpr uint32_t kQseed4Preload           = 0x0a20u;
+constexpr uint32_t kQseed4SrcSizeY          = 0x0a40u;
+constexpr uint32_t kQseed4SrcSizeUV         = 0x0a44u;
+constexpr uint32_t kQseed4OutSize           = 0x0a48u;
+constexpr uint32_t kQseed4InitPhaseX        = 0x0a90u;
+constexpr uint32_t kQseed4InitPhaseY        = 0x0a94u;
+constexpr uint32_t kQseed4InitPhaseUVX      = 0x0a98u;
+constexpr uint32_t kQseed4InitPhaseUVY      = 0x0a9cu;
 
 struct MmioOps {
     void *cookie;
@@ -62,6 +106,9 @@ struct MmioOps {
     uint64_t (*nowAbs)(void *cookie);
     uint32_t (*fdtHbb)(void *cookie);
     void     (*barrier)(void *cookie);
+    void     (*vblankSuspend)(void *cookie, bool resetTe);
+    void     (*vblankResume)(void *cookie);
+    void     (*scanoutReleased)(void *cookie);
 };
 
 #ifndef QCOM_DPU9_FUXI_HOST_TEST
@@ -118,6 +165,11 @@ uint32_t kRdMdp(void *c, uint32_t off) { return static_cast<KernelMmio *>(c)->md
 void     kWrMdp(void *c, uint32_t off, uint32_t v) { static_cast<KernelMmio *>(c)->mdp.wr32(off, v); }
 uint64_t kNowAbs(void *) { return mach_absolute_time(); }
 void     kBarrier(void *) { __asm__ volatile("dsb sy" ::: "memory"); }
+void     kVblankSuspend(void *, bool resetTe) { qcom_dpu9_cmd_vblank_kernel_suspend(resetTe); }
+void     kVblankResume(void *) { qcom_dpu9_cmd_vblank_kernel_resume(); }
+void     kScanoutReleased(void *) {
+    if (&native_dpu_scanout_released) native_dpu_scanout_released();
+}
 
 uint32_t kFdtHbb(void *) {
     static const char *const kPaths[] = {
@@ -145,6 +197,18 @@ uint32_t kFdtHbb(void *) {
 }
 #endif
 
+struct Vig0QosSnapshot {
+    uint32_t fetchCfg;
+    uint32_t dangerLut;
+    uint32_t safeLut;
+    uint32_t qosCtrl;
+    uint32_t creq0;
+    uint32_t creq1;
+    uint32_t cdpCntl;
+    uint32_t clkCtrl;
+    uint32_t opModeBase;
+};
+
 struct FuxiDpu9State {
     MmioOps io{};
     sm8550_dpu9::PanelTopology topo{QCOM_FUXI_PANEL_WIDTH, QCOM_FUXI_PANEL_HEIGHT, kFuxiMixers};
@@ -157,11 +221,23 @@ struct FuxiDpu9State {
     bool hasLayout = false;
     bool ubwcReady = false;
     bool cmdModeNeedStart = true;
+    bool lmBlendInited = false;
+    bool hasAppliedBg = false;
+    uint32_t appliedBg = 0u;
+
+    Vig0QosSnapshot vig0Qos{};
+    uint32_t initedPipeMask = 0u;
+    uint32_t usedPipeMask = 0u;
+    uint32_t usedMrMask = 0u;
     uint32_t ubwcPipeMask = 0u;
+    uint32_t cscPipeMask = 0u;
+    uint32_t cpPipeMask = 0u;
+
     uint32_t ubwcDecVer = 0u;
     uint32_t ubwcMdss144 = 0u;
     uint32_t ubwcCtrl2 = 0u;
     uint32_t ubwcPred = 0u;
+    uint32_t ubwcMetaErrors = 0u;
     uint32_t defaultBgraFmt = 0x237ffu;
     uint32_t defaultBgraPat = 0x03020001u;
     uint32_t pendingFlushMask = 0u;
@@ -177,6 +253,16 @@ struct FuxiDpu9State {
     native_dpu::SurfaceKey stagedKeys[native_dpu::kMaxLayers]{};
     uint32_t stagedKeyCount = 0u;
 
+    /* Scanout-busy 3-stage handoff matching caihong PadDpuVblank.inc:148-162:
+     * preparing (before GPU fence) -> armed (after CTL_FLUSH) -> shown (ONLY in pollLatched).
+     * Each stage tracks BOTH companion/scanout PA and anchorPa. */
+    uint64_t preparingKeys[native_dpu::kMaxLayers]{};
+    uint64_t preparingAnchors[native_dpu::kMaxLayers]{};
+    uint64_t armedKeys[native_dpu::kMaxLayers]{};
+    uint64_t armedAnchors[native_dpu::kMaxLayers]{};
+    uint64_t shownKeys[native_dpu::kMaxLayers]{};
+    uint64_t shownAnchors[native_dpu::kMaxLayers]{};
+
     uint32_t presents = 0u;
     uint32_t fastFlips = 0u;
     uint32_t fullPrograms = 0u;
@@ -189,18 +275,78 @@ FuxiDpu9State gFuxiDpu9;
 
 extern "C" void fuxiSyncUbwcDiag(void);
 
+static void notifyScanoutReleased(FuxiDpu9State &st) {
+    (void)st.waitCoord.scanoutReleased();
+    if (st.io.scanoutReleased) {
+        st.io.scanoutReleased(st.io.cookie);
+    }
+}
+
+static void clearPreparingKeys(FuxiDpu9State &st) {
+    for (unsigned i = 0; i < native_dpu::kMaxLayers; ++i) {
+        __atomic_store_n(&st.preparingKeys[i], 0ull, __ATOMIC_RELEASE);
+        __atomic_store_n(&st.preparingAnchors[i], 0ull, __ATOMIC_RELEASE);
+    }
+}
+
+static bool clearAllScanoutBusy(FuxiDpu9State &st) {
+    bool hadAny = false;
+    for (unsigned i = 0; i < native_dpu::kMaxLayers; ++i) {
+        hadAny |= (__atomic_exchange_n(&st.preparingKeys[i], 0ull, __ATOMIC_ACQ_REL) != 0ull);
+        hadAny |= (__atomic_exchange_n(&st.preparingAnchors[i], 0ull, __ATOMIC_ACQ_REL) != 0ull);
+        hadAny |= (__atomic_exchange_n(&st.armedKeys[i], 0ull, __ATOMIC_ACQ_REL) != 0ull);
+        hadAny |= (__atomic_exchange_n(&st.armedAnchors[i], 0ull, __ATOMIC_ACQ_REL) != 0ull);
+        hadAny |= (__atomic_exchange_n(&st.shownKeys[i], 0ull, __ATOMIC_ACQ_REL) != 0ull);
+        hadAny |= (__atomic_exchange_n(&st.shownAnchors[i], 0ull, __ATOMIC_ACQ_REL) != 0ull);
+        st.waitCoord.setLiveSlot(i, 0u);
+    }
+    st.liveKeyCount = 0u;
+    st.stagedKeyCount = 0u;
+    return hadAny;
+}
+
+/* Full proportional virtual-canvas (e.g., V57AP 1206x2622) -> physical panel (1080x2400)
+ * destination transform for ALL layers (full-screen, sub-rect, status bar, cursor, PIP). */
 static void normalizeLayerForPanel(const FuxiDpu9State &st, const native_dpu::LayerDesc &in,
                                    native_dpu::LayerDesc &out) {
     out = in;
     if (!out.active) return;
-    /* Map full-screen V57AP virtual canvas (1206x2622) onto physical 1080x2400 via VIG0 QSEED4. */
-    if (out.geom.dx == 0u && out.geom.dy == 0u &&
-        out.geom.dw == st.canvasWidth && out.geom.dh == st.canvasHeight &&
-        (st.canvasWidth != st.panelWidth || st.canvasHeight != st.panelHeight)) {
-        out.geom.dw = st.panelWidth;
-        out.geom.dh = st.panelHeight;
+    if (!st.canvasWidth || !st.canvasHeight || !st.panelWidth || !st.panelHeight) return;
+    if (st.canvasWidth == st.panelWidth && st.canvasHeight == st.panelHeight) return;
+    if (!out.geom.dw || !out.geom.dh) return;
+
+    const uint64_t cx0 = out.geom.dx;
+    const uint64_t cy0 = out.geom.dy;
+    const uint64_t cx1 = cx0 + out.geom.dw;
+    const uint64_t cy1 = cy0 + out.geom.dh;
+
+    uint64_t px0 = (cx0 * st.panelWidth + st.canvasWidth / 2u) / st.canvasWidth;
+    uint64_t py0 = (cy0 * st.panelHeight + st.canvasHeight / 2u) / st.canvasHeight;
+    uint64_t px1 = (cx1 * st.panelWidth + st.canvasWidth / 2u) / st.canvasWidth;
+    uint64_t py1 = (cy1 * st.panelHeight + st.canvasHeight / 2u) / st.canvasHeight;
+
+    if (px0 >= st.panelWidth) px0 = st.panelWidth - 1u;
+    if (py0 >= st.panelHeight) py0 = st.panelHeight - 1u;
+    if (px1 > st.panelWidth) px1 = st.panelWidth;
+    if (py1 > st.panelHeight) py1 = st.panelHeight;
+    if (px1 <= px0) px1 = px0 + 1u;
+    if (py1 <= py0) py1 = py0 + 1u;
+
+    out.geom.dx = uint32_t(px0);
+    out.geom.dy = uint32_t(py0);
+    out.geom.dw = uint32_t(px1 - px0);
+    out.geom.dh = uint32_t(py1 - py0);
+    if (out.geom.scaled()) {
         out.mrEligible = false;
     }
+}
+
+static bool hasAnyActiveLayer(const native_dpu::LayerDesc *layers, uint32_t count) {
+    if (!layers) return false;
+    for (uint32_t i = 0; i < count && i < native_dpu::kMaxLayers; ++i) {
+        if (layers[i].active) return true;
+    }
+    return false;
 }
 
 static bool validateAndPlan(const FuxiDpu9State &st, const native_dpu::LayerDesc *layers,
@@ -225,39 +371,124 @@ static bool validateAndPlan(const FuxiDpu9State &st, const native_dpu::LayerDesc
 
         if (L.video.enabled()) {
             if (!sm8550_dpu9::isVideoFourcc(L.format)) return false;
-            sm8550_dpu9::Qseed4Config qcfg{};
-            if (!sm8550_dpu9::computeQseed4Config(L.geom.sw, L.geom.sh, L.geom.dw, L.geom.dh, true, qcfg))
+            qcom_dpu9_qseed4_plan_t qplan{};
+            if (!qcom_dpu9_plan_qseed4_ex(L.geom.sw, L.geom.sh, L.geom.dw, L.geom.dh,
+                                          true, L.video.tenBit, &qplan))
                 return false;
         } else {
             sm8550_dpu9::PixelFormat pf{};
             if (!sm8550_dpu9::decodePixelFormat(L.format, 0u, st.defaultBgraFmt, st.defaultBgraPat, pf))
                 return false;
             if (L.ubwc.active) {
+                if (!st.ubwcReady) return false;
                 if (!sm8550_dpu9::ubwcCovers(L.ubwc.totalBytes, L.ubwc.pixelOffset, L.ubwc.pixelPitch,
                                              L.ubwc.flagPitch, uint64_t(L.geom.sx) + L.geom.sw,
                                              uint64_t(L.geom.sy) + L.geom.sh))
                     return false;
-            } else if (!L.stride || L.stride < L.geom.sw * pf.bpp) {
-                return false;
+            } else {
+                const uint64_t reqRowBytes = (uint64_t(L.geom.sx) + L.geom.sw) * pf.bpp;
+                if (!L.stride || reqRowBytes > L.stride) return false;
             }
             if (geom[i].scaled()) {
                 qcom_dpu9_qseed4_plan_t qplan{};
-                if (!qcom_dpu9_plan_vig0_qseed4(L.geom.sw, L.geom.sh, L.geom.dw, L.geom.dh,
-                                                pf.srcFormat, &qplan))
+                if (!qcom_dpu9_plan_qseed4_ex(L.geom.sw, L.geom.sh, L.geom.dw, L.geom.dh,
+                                              false, pf.is10Bit || pf.isFp16, &qplan))
                     return false;
             }
         }
-        const bool isRgbSingle = !L.video.enabled() && L.format != native_dpu::kFmtRgba16f && !L.ubwc.active;
+        const bool isRgbSingle = !L.video.enabled() && L.format != native_dpu::kFmtRgba16f &&
+                                 !L.ubwc.active && L.transfer == 0u;
         caps[i] = {L.mrEligible && isRgbSingle && !geom[i].scaled()};
     }
 
     return sm8550_dpu9::rm::allocate(st.topo, active, geom, video, caps, true, true, plan);
 }
 
+static void initPipeFromVig0Qos(FuxiDpu9State &st, unsigned pipe) {
+    if (pipe >= sm8550_dpu9::kPipeCount) return;
+    const uint32_t pBit = 1u << pipe;
+    if (st.initedPipeMask & pBit) return;
+    const uint32_t base = sm8550_dpu9::ssppBase(pipe);
+    const uint32_t fetchCfg = st.vig0Qos.fetchCfg ? st.vig0Qos.fetchCfg : QCOM_DPU9_SSPP_FETCH_CFG_RESET;
+    st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcYstride1, 0u);
+    st.io.wrMdp(st.io.cookie, base + kSsppConstColor, 0u);
+    st.io.wrMdp(st.io.cookie, base + kSsppExclRec, 0u);
+    st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppUbwcStaticCtrl, 0u);
+    st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppFetchConfig, fetchCfg);
+    st.io.wrMdp(st.io.cookie, base + kSsppDangerLut, st.vig0Qos.dangerLut);
+    st.io.wrMdp(st.io.cookie, base + kSsppSafeLut, st.vig0Qos.safeLut);
+    st.io.wrMdp(st.io.cookie, base + kSsppQosCtrl, st.vig0Qos.qosCtrl);
+    st.io.wrMdp(st.io.cookie, base + kSsppCreqLut0, st.vig0Qos.creq0);
+    st.io.wrMdp(st.io.cookie, base + kSsppCreqLut1, st.vig0Qos.creq1);
+    st.io.wrMdp(st.io.cookie, base + kSsppSysCache, 0u);
+    st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppCdpCntl, st.vig0Qos.cdpCntl);
+    st.io.wrMdp(st.io.cookie, base + kSsppMultirectOp, 0u);
+    st.io.wrMdp(st.io.cookie, base + kSsppClkCtrl, st.vig0Qos.clkCtrl);
+    st.initedPipeMask |= pBit;
+}
+
+static void initLm0BlendStages(FuxiDpu9State &st) {
+    if (st.lmBlendInited) return;
+    const uint32_t lm0 = sm8550_dpu9::lmBase(0u);
+    for (unsigned stage = kLmBlendStageFirst; stage < kLmBlendStageEnd; ++stage) {
+        const uint32_t bo = lm0 + kLmBlendBase + stage * kLmBlendStride;
+        st.io.wrMdp(st.io.cookie, bo + kLmBlendConstAlphaOffset, kLmBlendConstAlphaPremul);
+        st.io.wrMdp(st.io.cookie, bo + kLmBlendOpOffset, kLmBlendOpPremul);
+    }
+    st.lmBlendInited = true;
+}
+
+static bool applyBorderColor(FuxiDpu9State &st, uint32_t bgArgb, bool force) {
+    if (!force && st.hasAppliedBg && bgArgb == st.appliedBg) {
+        return false;
+    }
+    uint32_t c0 = 0u, c1 = 0u;
+    sm8550_dpu9::packBorderColor(bgArgb, c0, c1);
+    const uint32_t lm0 = sm8550_dpu9::lmBase(0u);
+    st.io.wrMdp(st.io.cookie, lm0 + sm8550_dpu9::kLmBorderColor0, c0);
+    st.io.wrMdp(st.io.cookie, lm0 + sm8550_dpu9::kLmBorderColor1, c1);
+    st.appliedBg = bgArgb;
+    st.hasAppliedBg = true;
+    return true;
+}
+
+/* Observe and W1C BOTH UBWC data error (0x138) and meta error (0x12c) (PadDpuScanout.inc:2294-2306). */
+static void observeAndClearPipeUbwcErrors(FuxiDpu9State &st, unsigned pipe, bool wasUbwc) {
+    const uint32_t base = sm8550_dpu9::ssppBase(pipe);
+    if (wasUbwc) {
+        const uint32_t data = st.io.rdMdp(st.io.cookie, base + sm8550_dpu9::kSsppUbwcErrorStatus);
+        const uint32_t meta = st.io.rdMdp(st.io.cookie, base + kSsppUbwcMetaErrStatus);
+        if (data) st.ubwcErrors.observe(pipe, data);
+        if (meta) {
+            st.ubwcErrors.observe(pipe, meta);
+            ++st.ubwcMetaErrors;
+            st.io.wrMdp(st.io.cookie, base + kSsppUbwcMetaErrStatus, QCOM_DPU9_SSPP_UBWC_ERR_CLEAR);
+        }
+    }
+    st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppUbwcErrorStatus, QCOM_DPU9_SSPP_UBWC_ERR_CLEAR);
+}
+
+static void resetPipeUbwcState(FuxiDpu9State &st, unsigned pipe) {
+    const uint32_t pBit = 1u << pipe;
+    if (!(st.ubwcPipeMask & pBit)) return;
+    const uint32_t base = sm8550_dpu9::ssppBase(pipe);
+    const uint32_t fetchCfg = st.vig0Qos.fetchCfg ? st.vig0Qos.fetchCfg : QCOM_DPU9_SSPP_FETCH_CFG_RESET;
+    st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrc1Addr, 0u);
+    st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrc2Addr, 0u);
+    st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrc3Addr, 0u);
+    st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcYstride1, 0u);
+    st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppUbwcStaticCtrl, 0u);
+    st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppFetchConfig, fetchCfg);
+    observeAndClearPipeUbwcErrors(st, pipe, true);
+    st.ubwcPipeMask &= ~pBit;
+}
+
 static void programPipeAddresses(FuxiDpu9State &st, const sm8550_dpu9::rm::Assign &a,
                                  const native_dpu::LayerDesc &L) {
     const uint32_t base = sm8550_dpu9::ssppBase(a.pipe);
-    if (L.video.enabled()) {
+    if (a.rect == 1u) {
+        st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrc1Addr, L.iova);
+    } else if (L.video.enabled()) {
         st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrc0Addr, L.iova + L.video.yBase);
         st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrc1Addr, L.iova + L.video.uvBase);
     } else if (L.ubwc.active) {
@@ -266,24 +497,180 @@ static void programPipeAddresses(FuxiDpu9State &st, const sm8550_dpu9::rm::Assig
         st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrc2Addr, L.iova);
         st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrc3Addr, 0u);
     } else {
-        const uint32_t addrReg = (a.rect == 0u) ? sm8550_dpu9::kSsppSrc0Addr : sm8550_dpu9::kSsppSrc1Addr;
-        st.io.wrMdp(st.io.cookie, base + addrReg, L.iova);
+        st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrc0Addr, L.iova);
     }
 }
 
-static void writeSwPixExt(FuxiDpu9State &st, uint32_t base, uint32_t reqSize) {
-    st.io.wrMdp(st.io.cookie, base + QCOM_DPU9_SSPP_SW_PIX_EXT_C0_LR, 0u);
-    st.io.wrMdp(st.io.cookie, base + QCOM_DPU9_SSPP_SW_PIX_EXT_C0_TB, 0u);
+static void writeSwPixExtFull(FuxiDpu9State &st, uint32_t base,
+                              uint32_t peLr, uint32_t peTb, uint32_t reqSize,
+                              uint32_t c1PeLr, uint32_t c1ReqSize) {
+    st.io.wrMdp(st.io.cookie, base + QCOM_DPU9_SSPP_SW_PIX_EXT_C0_LR, peLr);
+    st.io.wrMdp(st.io.cookie, base + QCOM_DPU9_SSPP_SW_PIX_EXT_C0_TB, peTb);
     st.io.wrMdp(st.io.cookie, base + QCOM_DPU9_SSPP_SW_PIX_EXT_C0_RQ, reqSize);
-    st.io.wrMdp(st.io.cookie, base + QCOM_DPU9_SSPP_SW_PIX_EXT_C1_LR, 0u);
-    st.io.wrMdp(st.io.cookie, base + QCOM_DPU9_SSPP_SW_PIX_EXT_C1_TB, 0u);
-    st.io.wrMdp(st.io.cookie, base + QCOM_DPU9_SSPP_SW_PIX_EXT_C1_RQ, reqSize);
-    st.io.wrMdp(st.io.cookie, base + QCOM_DPU9_SSPP_SW_PIX_EXT_C3_LR, 0u);
-    st.io.wrMdp(st.io.cookie, base + QCOM_DPU9_SSPP_SW_PIX_EXT_C3_TB, 0u);
+    st.io.wrMdp(st.io.cookie, base + QCOM_DPU9_SSPP_SW_PIX_EXT_C1_LR, c1PeLr);
+    st.io.wrMdp(st.io.cookie, base + QCOM_DPU9_SSPP_SW_PIX_EXT_C1_TB, peTb);
+    st.io.wrMdp(st.io.cookie, base + QCOM_DPU9_SSPP_SW_PIX_EXT_C1_RQ, c1ReqSize);
+    st.io.wrMdp(st.io.cookie, base + QCOM_DPU9_SSPP_SW_PIX_EXT_C3_LR, peLr);
+    st.io.wrMdp(st.io.cookie, base + QCOM_DPU9_SSPP_SW_PIX_EXT_C3_TB, peTb);
     st.io.wrMdp(st.io.cookie, base + QCOM_DPU9_SSPP_SW_PIX_EXT_C3_RQ, reqSize);
 }
 
-static void programPipeFull(FuxiDpu9State &st, const sm8550_dpu9::rm::Assign &a,
+static void programPipeRec0(FuxiDpu9State &st, const sm8550_dpu9::rm::Assign &a,
+                            const native_dpu::LayerDesc &rawL, bool pipeHasMr) {
+    native_dpu::LayerDesc L{};
+    normalizeLayerForPanel(st, rawL, L);
+
+    initPipeFromVig0Qos(st, a.pipe);
+
+    const uint32_t base = sm8550_dpu9::ssppBase(a.pipe);
+    const uint32_t pBit = 1u << a.pipe;
+    const bool isVig = sm8550_dpu9::rm::isVig(a.pipe);
+    const uint32_t outW = uint32_t(a.ox1 - a.ox0);
+    const uint32_t outH = uint32_t(a.oy1 - a.oy0);
+    const uint32_t srcW = L.geom.sw;
+    const uint32_t srcH = L.geom.sh;
+    const uint32_t srcPacked = (srcH << 16) | srcW;
+    const uint32_t imgPacked = ((L.geom.sy + srcH) << 16) | (L.geom.sx + srcW);
+    const uint32_t dstPacked = (outH << 16) | outW;
+    const bool yuv = L.video.enabled();
+    const bool scaled = L.geom.scaled() || yuv;
+
+    st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcSize,    srcPacked);
+    st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcImgSize, imgPacked);
+    st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcXy,      (L.geom.sy << 16) | L.geom.sx);
+    st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppOutSize,    dstPacked);
+    st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppOutXy,      (uint32_t(a.oy0) << 16) | uint32_t(a.ox0));
+
+    const uint32_t baseOp = (isVig ? st.vig0Qos.opModeBase : 0u) | QCOM_DPU9_SSPP_OP_PE_OVERRIDE;
+    uint32_t opMode = baseOp;
+    bool isDx = false;
+
+    if (yuv) {
+        if (st.ubwcPipeMask & pBit) {
+            resetPipeUbwcState(st, a.pipe);
+        }
+        const sm8550_dpu9::Video v{L.video.yBase, L.video.uvBase, L.video.yPitch, L.video.uvPitch,
+                                   L.video.bytes, L.video.matrix, L.video.tenBit, L.video.fullRange, L.video.transfer};
+        isDx = v.ten;
+        const uint32_t activeFmt = sm8550_dpu9::encodeVideoSrcFormat(v);
+        const uint32_t fetchCfg = st.vig0Qos.fetchCfg ? st.vig0Qos.fetchCfg : QCOM_DPU9_SSPP_FETCH_CFG_RESET;
+        st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrc2Addr, 0u);
+        st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrc3Addr, 0u);
+        st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcYstride0, (v.uvPitch << 16) | (v.yPitch & 0xffffu));
+        st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcYstride1, 0u);
+        st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcFormat, activeFmt);
+        st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcUnpackPat, kSsppVideoUnpackPat);
+        st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppUbwcStaticCtrl, 0u);
+        st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppFetchConfig, fetchCfg);
+
+        /* Complete CSC10 programming (PadDpuVideo.inc:77-90): coeff, preClamp, postClamp, preBias, postBias, opMode. */
+        const auto csc = sm8550_dpu9::encodeCsc10Regs(v);
+        for (unsigned j = 0; j < 5u; ++j)
+            st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppCsc10CoeffBase + j * 4u, csc.coeff[j]);
+        for (unsigned j = 0; j < 3u; ++j) {
+            st.io.wrMdp(st.io.cookie, base + kSsppCsc10PreClampBase + j * 4u, csc.preClamp[j]);
+            st.io.wrMdp(st.io.cookie, base + kSsppCsc10PostClampBase + j * 4u, csc.postClamp[j]);
+            st.io.wrMdp(st.io.cookie, base + kSsppCsc10PreBiasBase + j * 4u, csc.preBias[j]);
+            st.io.wrMdp(st.io.cookie, base + kSsppCsc10PostBiasBase + j * 4u, csc.postBias[j]);
+        }
+        st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppCsc10Offset, csc.opMode);
+        st.cscPipeMask |= pBit;
+
+        /* SM8550 DPU 9.0 has FP16 at +0x200 (no +0x700 UCSC): clear FP16 when switching to YUV. */
+        if (st.cpPipeMask & pBit) {
+            st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppFp16Rec0Offset, 0u);
+            st.cpPipeMask &= ~pBit;
+        }
+    } else {
+        if (isVig && (st.cscPipeMask & pBit)) {
+            st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppCsc10Offset, 0u);
+            st.cscPipeMask &= ~pBit;
+        }
+        sm8550_dpu9::PixelFormat pf{};
+        (void)sm8550_dpu9::decodePixelFormat(L.format, 0u, st.defaultBgraFmt, st.defaultBgraPat, pf);
+        isDx = pf.is10Bit || pf.isFp16;
+
+        if (L.ubwc.active) {
+            st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcYstride0, L.ubwc.pixelPitch);
+            st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcYstride1, L.ubwc.flagPitch);
+            st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcFormat,
+                        pf.srcFormat | QCOM_DPU9_SSPP_UBWC_FETCH_MODE);
+            st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcUnpackPat,
+                        QCOM_DPU9_SSPP_UBWC_UNPACK_WZYX);
+            const bool scaledUbwcStats = isVig && scaled;
+            if (scaledUbwcStats) {
+                st.io.wrMdp(st.io.cookie, base + kSsppUbwcStatsCtrl, 0u);
+            }
+            st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppUbwcStaticCtrl,
+                        QCOM_DPU9_SSPP_UBWC_STATIC_RGB4 | (scaledUbwcStats ? (1u << 24) : 0u));
+            st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppFetchConfig,
+                        qcom_dpu9_encode_sspp_fetch_config(st.ubwc.highestBankBit));
+            opMode |= QCOM_DPU9_SSPP_OP_BWC_EN;
+            const bool wasUbwc = (st.ubwcPipeMask & pBit) != 0u;
+            st.ubwcPipeMask |= pBit;
+            observeAndClearPipeUbwcErrors(st, a.pipe, wasUbwc);
+            if (st.cpPipeMask & pBit) {
+                st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppFp16Rec0Offset, 0u);
+                st.cpPipeMask &= ~pBit;
+            }
+        } else {
+            st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcFormat, pf.srcFormat);
+            st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcUnpackPat, pf.unpackPattern);
+            st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcYstride0, L.stride & 0xffffu);
+            if (st.ubwcPipeMask & pBit) {
+                resetPipeUbwcState(st, a.pipe);
+            }
+            const auto srcTr = static_cast<sm8550_dpu9::Transfer>(L.transfer);
+            const uint32_t fpOp = pf.isFp16 ? sm8550_dpu9::fp16OpMode(srcTr, sm8550_dpu9::Transfer::Sdr) : 0u;
+            if (fpOp || (st.cpPipeMask & pBit)) {
+                st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppFp16Rec0Offset, fpOp);
+                if (fpOp) st.cpPipeMask |= pBit;
+                else st.cpPipeMask &= ~pBit;
+            }
+        }
+    }
+
+    /* Program SW_PIX_EXT (required with PE_OVERRIDE on every active pipe) and VIG QSEED4. */
+    if (isVig) {
+        qcom_dpu9_qseed4_plan_t qplan{};
+        if (qcom_dpu9_plan_qseed4_ex(srcW, srcH, outW, outH, yuv, isDx, &qplan) && qplan.enabled) {
+            const uint32_t reqSize = (qplan.req_h << 16) | qplan.req_w;
+            const uint32_t uvReqSize = (qplan.uv_req_h << 16) | qplan.uv_req_w;
+            writeSwPixExtFull(st, base, qplan.pe_lr, qplan.pe_tb, reqSize,
+                              yuv ? qplan.uv_pe_lr : qplan.pe_lr,
+                              yuv ? uvReqSize : reqSize);
+            st.io.wrMdp(st.io.cookie, base + kQseed4InitPhaseX,   qplan.init_phase_x);
+            st.io.wrMdp(st.io.cookie, base + kQseed4InitPhaseY,   qplan.init_phase_y);
+            st.io.wrMdp(st.io.cookie, base + kQseed4InitPhaseUVX, qplan.uv_init_phase_x);
+            st.io.wrMdp(st.io.cookie, base + kQseed4InitPhaseUVY, qplan.uv_init_phase_y);
+            st.io.wrMdp(st.io.cookie, base + kQseed4PhaseStepX,   qplan.phase_step_x);
+            st.io.wrMdp(st.io.cookie, base + kQseed4PhaseStepY,   qplan.phase_step_y);
+            st.io.wrMdp(st.io.cookie, base + kQseed4PhaseStepUVX, qplan.uv_phase_step_x);
+            st.io.wrMdp(st.io.cookie, base + kQseed4PhaseStepUVY, qplan.uv_phase_step_y);
+            st.io.wrMdp(st.io.cookie, base + kQseed4Preload,      qplan.preload);
+            st.io.wrMdp(st.io.cookie, base + kQseed4SrcSizeY,     reqSize);
+            st.io.wrMdp(st.io.cookie, base + kQseed4SrcSizeUV,    yuv ? uvReqSize : reqSize);
+            st.io.wrMdp(st.io.cookie, base + kQseed4OutSize,      dstPacked);
+            st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppQseed4OpMode, qplan.qseed_op_mode);
+            ++st.scaledFlips;
+        } else {
+            writeSwPixExtFull(st, base, 0u, 0u, srcPacked, 0u, srcPacked);
+            st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppQseed4OpMode, 0u);
+        }
+    } else {
+        writeSwPixExtFull(st, base, 0u, 0u, srcPacked, 0u, srcPacked);
+    }
+
+    st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcOpMode, opMode);
+    if (!pipeHasMr) {
+        st.io.wrMdp(st.io.cookie, base + kSsppMultirectOp, 0u);
+    }
+    programPipeAddresses(st, a, L);
+}
+
+/* SmartDMA v2.5 REC1 programming (PadDpuScanout.inc:2696-2720).
+ * MUST run after ALL REC0 items so YSTRIDE0[15:0] is already programmed. */
+static void programPipeRec1(FuxiDpu9State &st, const sm8550_dpu9::rm::Assign &a,
                             const native_dpu::LayerDesc &rawL) {
     native_dpu::LayerDesc L{};
     normalizeLayerForPanel(st, rawL, L);
@@ -291,118 +678,24 @@ static void programPipeFull(FuxiDpu9State &st, const sm8550_dpu9::rm::Assign &a,
     const uint32_t base = sm8550_dpu9::ssppBase(a.pipe);
     const uint32_t outW = uint32_t(a.ox1 - a.ox0);
     const uint32_t outH = uint32_t(a.oy1 - a.oy0);
-    const uint32_t srcW = L.geom.sw;
-    const uint32_t srcH = L.geom.sh;
-    const uint32_t srcPacked = (srcH << 16) | srcW;
-    const uint32_t dstPacked = (outH << 16) | outW;
+    const uint32_t sz = (outH << 16) | outW;
 
-    if (a.rect == 0u) {
-        st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcSize,    srcPacked);
-        st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcImgSize, srcPacked);
-        st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcXy,      (L.geom.sy << 16) | L.geom.sx);
-        st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppOutSize,    dstPacked);
-        st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppOutXy,      (uint32_t(a.oy0) << 16) | uint32_t(a.ox0));
+    sm8550_dpu9::PixelFormat pf{};
+    (void)sm8550_dpu9::decodePixelFormat(L.format, 0u, st.defaultBgraFmt, st.defaultBgraPat, pf);
 
-        uint32_t opMode = 0u;
-        uint32_t activeFmt = st.defaultBgraFmt;
-
-        if (L.video.enabled()) {
-            const sm8550_dpu9::Video v{L.video.yBase, L.video.uvBase, L.video.yPitch, L.video.uvPitch,
-                                       L.video.bytes, L.video.matrix, L.video.tenBit, L.video.fullRange, L.video.transfer};
-            activeFmt = sm8550_dpu9::encodeVideoSrcFormat(v);
-            st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcYstride0, (v.uvPitch << 16) | v.yPitch);
-            st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcFormat, activeFmt);
-            st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcUnpackPat, 0x03020001u);
-
-            const auto csc = sm8550_dpu9::encodeCsc10Regs(v);
-            st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppCsc10Offset, csc.opMode);
-            for (unsigned j = 0; j < 5u; ++j)
-                st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppCsc10CoeffBase + j * 4u, csc.coeff[j]);
-        } else {
-            sm8550_dpu9::PixelFormat pf{};
-            (void)sm8550_dpu9::decodePixelFormat(L.format, 0u, st.defaultBgraFmt, st.defaultBgraPat, pf);
-            activeFmt = pf.srcFormat;
-            const uint32_t pBit = 1u << a.pipe;
-            if (L.ubwc.active) {
-                st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcYstride0, L.ubwc.pixelPitch);
-                st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcYstride1, L.ubwc.flagPitch);
-                st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcFormat,
-                            pf.srcFormat | QCOM_DPU9_SSPP_UBWC_FETCH_MODE);
-                st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcUnpackPat,
-                            QCOM_DPU9_SSPP_UBWC_UNPACK_WZYX);
-                st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppUbwcStaticCtrl,
-                            QCOM_DPU9_SSPP_UBWC_STATIC_RGB4);
-                st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppFetchConfig,
-                            qcom_dpu9_encode_sspp_fetch_config(st.ubwc.highestBankBit));
-                writeSwPixExt(st, base, srcPacked);
-                opMode |= QCOM_DPU9_SSPP_OP_BWC_EN | QCOM_DPU9_SSPP_OP_PE_OVERRIDE;
-                st.ubwcPipeMask |= pBit;
-                st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppUbwcErrorStatus,
-                            QCOM_DPU9_SSPP_UBWC_ERR_CLEAR);
-            } else {
-                st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcFormat, pf.srcFormat);
-                st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcUnpackPat, pf.unpackPattern);
-                st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcYstride0, L.stride);
-                if (st.ubwcPipeMask & pBit) {
-                    st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrc1Addr, 0u);
-                    st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrc2Addr, 0u);
-                    st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrc3Addr, 0u);
-                    st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcYstride1, 0u);
-                    st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppUbwcStaticCtrl, 0u);
-                    st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppFetchConfig,
-                                QCOM_DPU9_SSPP_FETCH_CFG_RESET);
-                    st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppUbwcErrorStatus,
-                                QCOM_DPU9_SSPP_UBWC_ERR_CLEAR);
-                    st.ubwcPipeMask &= ~pBit;
-                }
-            }
-            if (pf.isFp16) {
-                const auto srcTr = static_cast<sm8550_dpu9::Transfer>(L.transfer);
-                const uint32_t fpOp = sm8550_dpu9::fp16OpMode(srcTr, sm8550_dpu9::Transfer::Sdr);
-                st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppFp16Rec0Offset, fpOp);
-            }
-        }
-
-        /* VIG QSEED4 v3.2 programming (supports 1206x2622 -> 1080x2400 hardware downscale). */
-        if (sm8550_dpu9::rm::isVig(a.pipe)) {
-            qcom_dpu9_qseed4_plan_t qplan{};
-            if (qcom_dpu9_plan_vig0_qseed4(srcW, srcH, outW, outH, activeFmt, &qplan)) {
-                if (qplan.enabled) {
-                    writeSwPixExt(st, base, srcPacked);
-                    opMode |= QCOM_DPU9_SSPP_OP_PE_OVERRIDE;
-                    st.io.wrMdp(st.io.cookie, base + kQseed4InitPhaseX,   0u);
-                    st.io.wrMdp(st.io.cookie, base + kQseed4InitPhaseY,   0u);
-                    st.io.wrMdp(st.io.cookie, base + kQseed4InitPhaseUVX, 0u);
-                    st.io.wrMdp(st.io.cookie, base + kQseed4InitPhaseUVY, 0u);
-                    st.io.wrMdp(st.io.cookie, base + kQseed4PhaseStepX,   qplan.phase_step_x);
-                    st.io.wrMdp(st.io.cookie, base + kQseed4PhaseStepY,   qplan.phase_step_y);
-                    st.io.wrMdp(st.io.cookie, base + kQseed4PhaseStepUVX, qplan.phase_step_x);
-                    st.io.wrMdp(st.io.cookie, base + kQseed4PhaseStepUVY, qplan.phase_step_y);
-                    st.io.wrMdp(st.io.cookie, base + kQseed4Preload,      qplan.preload);
-                    st.io.wrMdp(st.io.cookie, base + kQseed4SrcSizeY,     srcPacked);
-                    st.io.wrMdp(st.io.cookie, base + kQseed4SrcSizeUV,    srcPacked);
-                    st.io.wrMdp(st.io.cookie, base + kQseed4OutSize,      dstPacked);
-                    st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppQseed4OpMode, qplan.qseed_op_mode);
-                    ++st.scaledFlips;
-                } else {
-                    st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppQseed4OpMode, 0u);
-                }
-            }
-        }
-
-        st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcOpMode, opMode);
-        const uint32_t mrCtl = (a.mrMode == sm8550_dpu9::rm::kParallel) ? 0x1u :
-                               (a.mrMode == sm8550_dpu9::rm::kTimeMx)   ? 0x3u : 0x0u;
-        st.io.wrMdp(st.io.cookie, base + kSsppMultirectOp, mrCtl);
-    } else {
-        st.io.wrMdp(st.io.cookie, base + kSsppRec1SrcSize, srcPacked);
-        st.io.wrMdp(st.io.cookie, base + kSsppRec1SrcXy,   (L.geom.sy << 16) | L.geom.sx);
-        st.io.wrMdp(st.io.cookie, base + kSsppRec1OutSize, dstPacked);
-        st.io.wrMdp(st.io.cookie, base + kSsppRec1OutXy,   (uint32_t(a.oy0) << 16) | uint32_t(a.ox0));
-        st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcYstride1, L.stride);
-    }
-
-    programPipeAddresses(st, a, L);
+    st.io.wrMdp(st.io.cookie, base + kSsppRec1OutSize,   sz);
+    st.io.wrMdp(st.io.cookie, base + kSsppRec1OutXy,     (uint32_t(a.oy0) << 16) | uint32_t(a.ox0));
+    st.io.wrMdp(st.io.cookie, base + kSsppRec1SrcSize,   sz);
+    st.io.wrMdp(st.io.cookie, base + kSsppRec1SrcXy,     (L.geom.sy << 16) | L.geom.sx);
+    st.io.wrMdp(st.io.cookie, base + kSsppRec1SrcFormat, pf.srcFormat);
+    st.io.wrMdp(st.io.cookie, base + kSsppRec1UnpackPat, pf.unpackPattern);
+    st.io.wrMdp(st.io.cookie, base + kSsppRec1SrcOpMode, QCOM_DPU9_SSPP_OP_PE_OVERRIDE);
+    st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrc1Addr, L.iova);
+    const uint32_t curYstride0 = st.io.rdMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcYstride0);
+    st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcYstride0,
+                (curYstride0 & 0xffffu) | ((L.stride & 0xffffu) << 16));
+    const uint32_t mrCtl = (a.mrMode == sm8550_dpu9::rm::kTimeMx) ? kSsppMultirectTimeMx : kSsppMultirectParallel;
+    st.io.wrMdp(st.io.cookie, base + kSsppMultirectOp, mrCtl);
 }
 
 static void kickoffCtl0(FuxiDpu9State &st, uint32_t flushMask) {
@@ -417,13 +710,45 @@ static void kickoffCtl0(FuxiDpu9State &st, uint32_t flushMask) {
     st.pendingFlushMask = flushMask;
 }
 
-static void programCtl0SingleLm(FuxiDpu9State &st, const sm8550_dpu9::rm::Plan &plan, bool blank) {
+static void cleanupRemovedPipes(FuxiDpu9State &st, uint32_t newPipeMask, uint32_t newMrMask,
+                                uint32_t &extraFlushMask) {
+    for (unsigned pi = 0; pi < sm8550_dpu9::kPipeCount; ++pi) {
+        const uint32_t bit = 1u << pi;
+        if ((st.usedMrMask & bit) && !(newMrMask & bit)) {
+            st.io.wrMdp(st.io.cookie, sm8550_dpu9::ssppBase(pi) + kSsppMultirectOp, 0u);
+            extraFlushMask |= sm8550_dpu9::rm::ctlFlushBit(pi);
+        }
+        if ((st.usedPipeMask & bit) && !(newPipeMask & bit)) {
+            const uint32_t base = sm8550_dpu9::ssppBase(pi);
+            if (sm8550_dpu9::rm::isVig(pi)) {
+                st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppQseed4OpMode, 0u);
+                if (st.cscPipeMask & bit) {
+                    st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppCsc10Offset, 0u);
+                    st.cscPipeMask &= ~bit;
+                }
+            }
+            if (st.cpPipeMask & bit) {
+                st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppFp16Rec0Offset, 0u);
+                st.cpPipeMask &= ~bit;
+            }
+            if (st.ubwcPipeMask & bit) {
+                resetPipeUbwcState(st, pi);
+            }
+            extraFlushMask |= sm8550_dpu9::rm::ctlFlushBit(pi);
+        }
+    }
+}
+
+static void programCtl0SingleLm(FuxiDpu9State &st, const sm8550_dpu9::rm::Plan &plan,
+                                bool blank, uint32_t bgArgb, uint32_t extraFlushMask) {
     const uint32_t ctl = sm8550_dpu9::ctlBase(0u);
     uint32_t fetchActive = 0u;
-    uint32_t flushMask = kCtlFlushLm0;
+    uint32_t flushMask = kCtlFlushLm0 | extraFlushMask;
     uint32_t ext[5] = {};
+    ext[0] = kCtlBorderEn; // Always enable LM_0 border layer (PadDpuScanout.inc:2491)
 
     if (!blank) {
+        (void)applyBorderColor(st, bgArgb, false);
         for (unsigned i = 0; i < plan.count; ++i) {
             const auto &a = plan.items[i];
             if (a.slice != 0u) continue;
@@ -432,18 +757,14 @@ static void programCtl0SingleLm(FuxiDpu9State &st, const sm8550_dpu9::rm::Plan &
             flushMask |= sm8550_dpu9::rm::ctlFlushBit(a.pipe);
         }
     } else {
-        uint32_t c0 = 0u, c1 = 0u;
-        sm8550_dpu9::packBorderColor(0xff000000u, c0, c1);
-        const uint32_t lm0 = sm8550_dpu9::lmBase(0u);
-        st.io.wrMdp(st.io.cookie, lm0 + sm8550_dpu9::kLmBorderColor0, c0);
-        st.io.wrMdp(st.io.cookie, lm0 + sm8550_dpu9::kLmBorderColor1, c1);
+        (void)applyBorderColor(st, bgArgb, true);
     }
 
     st.io.wrMdp(st.io.cookie, ctl + sm8550_dpu9::kCtlLayer0,    ext[0]);
     st.io.wrMdp(st.io.cookie, ctl + sm8550_dpu9::kCtlLayerExt0, ext[1]);
     st.io.wrMdp(st.io.cookie, ctl + sm8550_dpu9::kCtlLayerExt1, ext[2]);
     st.io.wrMdp(st.io.cookie, ctl + sm8550_dpu9::kCtlLayerExt2, ext[3]);
-    st.io.wrMdp(st.io.cookie, ctl + sm8550_dpu9::kCtlLayerExt3, ext[4]);
+    st.io.wrMdp(st.io.cookie, ctl + kCtlLayerExt4,              ext[4]);
     st.io.wrMdp(st.io.cookie, ctl + sm8550_dpu9::kCtlFetchPipeActive, fetchActive);
     kickoffCtl0(st, flushMask);
 }
@@ -463,7 +784,8 @@ static bool fuxiDpu9Start(void *ctx, uint32_t width, uint32_t height, uint32_t h
 #ifndef QCOM_DPU9_FUXI_HOST_TEST
     if (!st->io.rdMdp) {
         if (!gKernelMmio.mapAll()) return false;
-        st->io = {&gKernelMmio, kRdMdss, kWrMdss, kRdMdp, kWrMdp, kNowAbs, kFdtHbb, kBarrier};
+        st->io = {&gKernelMmio, kRdMdss, kWrMdss, kRdMdp, kWrMdp, kNowAbs, kFdtHbb, kBarrier,
+                  kVblankSuspend, kVblankResume, kScanoutReleased};
     }
 #else
     if (!st->io.rdMdp) return false;
@@ -481,6 +803,15 @@ static bool fuxiDpu9Start(void *ctx, uint32_t width, uint32_t height, uint32_t h
     st->ubwcErrors.reset();
     st->ubwcReady = false;
     st->ubwcPipeMask = 0u;
+    st->cscPipeMask = 0u;
+    st->cpPipeMask = 0u;
+    st->usedPipeMask = 1u << 0; // UEFI boot scans on VIG0
+    st->usedMrMask = 0u;
+    st->initedPipeMask = 1u << 0;
+    st->lmBlendInited = false;
+    st->hasAppliedBg = false;
+    st->appliedBg = 0u;
+    st->ubwcMetaErrors = 0u;
     st->ubwcDecVer = decVer;
     st->ubwcMdss144 = st->io.rdMdss(st->io.cookie, QCOM_DPU9_MDSS_UBWC_STATIC);
     st->ubwcCtrl2 = st->io.rdMdss(st->io.cookie, QCOM_DPU9_MDSS_UBWC_CTRL_2);
@@ -517,17 +848,28 @@ static bool fuxiDpu9Start(void *ctx, uint32_t width, uint32_t height, uint32_t h
         }
     }
 
-    const uint32_t liveFmt = st->io.rdMdp(st->io.cookie, sm8550_dpu9::vigBase(0u) + sm8550_dpu9::kSsppSrcFormat);
-    const uint32_t livePat = st->io.rdMdp(st->io.cookie, sm8550_dpu9::vigBase(0u) + sm8550_dpu9::kSsppSrcUnpackPat);
+    /* Snapshot live UEFI VIG0 format and QoS/LUT/CDP/CLK once for initializing VIG1..3 and DMA0..5. */
+    const uint32_t vig0 = sm8550_dpu9::vigBase(0u);
+    const uint32_t liveFmt = st->io.rdMdp(st->io.cookie, vig0 + sm8550_dpu9::kSsppSrcFormat) & ~(3u << 30);
+    const uint32_t livePat = st->io.rdMdp(st->io.cookie, vig0 + sm8550_dpu9::kSsppSrcUnpackPat);
     if (liveFmt) st->defaultBgraFmt = liveFmt;
     if (livePat) st->defaultBgraPat = livePat;
 
+    st->vig0Qos.fetchCfg   = st->io.rdMdp(st->io.cookie, vig0 + sm8550_dpu9::kSsppFetchConfig);
+    st->vig0Qos.dangerLut  = st->io.rdMdp(st->io.cookie, vig0 + kSsppDangerLut);
+    st->vig0Qos.safeLut    = st->io.rdMdp(st->io.cookie, vig0 + kSsppSafeLut);
+    st->vig0Qos.qosCtrl    = st->io.rdMdp(st->io.cookie, vig0 + kSsppQosCtrl);
+    st->vig0Qos.creq0      = st->io.rdMdp(st->io.cookie, vig0 + kSsppCreqLut0);
+    st->vig0Qos.creq1      = st->io.rdMdp(st->io.cookie, vig0 + kSsppCreqLut1);
+    st->vig0Qos.cdpCntl    = st->io.rdMdp(st->io.cookie, vig0 + sm8550_dpu9::kSsppCdpCntl);
+    st->vig0Qos.clkCtrl    = st->io.rdMdp(st->io.cookie, vig0 + kSsppClkCtrl);
+    st->vig0Qos.opModeBase = st->io.rdMdp(st->io.cookie, vig0 + sm8550_dpu9::kSsppSrcOpMode) &
+                             ~(QCOM_DPU9_SSPP_OP_BWC_EN | QCOM_DPU9_SSPP_OP_PE_OVERRIDE);
+
 #ifndef QCOM_DPU9_FUXI_HOST_TEST
-    /* Lock Samsung E6 panel to 120 Hz + TE ON on scanout start. */
-    if (qcom_dsi_cmd_dma_t *dma = qcom_dsi0_kernel_dma()) {
-        qcom_samsung_e6_panel_t panel{};
-        qcom_e6_panel_init(&panel, dma, QCOM_E6_BL_EXTENDED_MAX_DBV);
-        (void)qcom_e6_lock_120hz(&panel);
+    /* Use unified kernel panel singleton shared with QcomDsiBacklight. */
+    if (qcom_samsung_e6_panel_t *panel = qcom_e6_kernel_panel()) {
+        (void)qcom_e6_lock_120hz(panel);
     }
 #endif
 
@@ -545,11 +887,18 @@ static void fuxiDpu9Stop(void *ctx) {
     st->started = false;
     st->hasLayout = false;
     st->ubwcReady = false;
+    st->lmBlendInited = false;
+    st->hasAppliedBg = false;
     st->ubwcPipeMask = 0u;
+    st->cscPipeMask = 0u;
+    st->cpPipeMask = 0u;
+    st->usedPipeMask = 0u;
+    st->usedMrMask = 0u;
+    st->initedPipeMask = 0u;
     st->pendingFlushMask = 0u;
-    for (unsigned i = 0; i < native_dpu::kMaxLayers; ++i) st->waitCoord.setLiveSlot(i, 0u);
-    st->liveKeyCount = 0u;
-    st->stagedKeyCount = 0u;
+    if (clearAllScanoutBusy(*st)) {
+        notifyScanoutReleased(*st);
+    }
 #ifndef QCOM_DPU9_FUXI_HOST_TEST
     if (st->io.cookie == &gKernelMmio) {
         gKernelMmio.unmapAll();
@@ -561,17 +910,62 @@ static void fuxiDpu9Stop(void *ctx) {
 static bool fuxiDpu9CanScanout(void *ctx, const native_dpu::LayerDesc *layers, uint32_t layerCount) {
     auto *st = static_cast<const FuxiDpu9State *>(ctx);
     if (!st || !st->started) return false;
+    if (layerCount == 0u || !hasAnyActiveLayer(layers, layerCount)) return true;
     sm8550_dpu9::rm::Plan plan{};
     return validateAndPlan(*st, layers, layerCount, plan);
 }
 
-static bool fuxiDpu9Present(void *ctx, const native_dpu::LayerDesc *layers, uint32_t layerCount,
-                            bool fastFlip, uint64_t *outLatchHint) {
+static void fuxiDpu9ReserveScanout(void *ctx, const native_dpu::SurfaceKey *keys, uint32_t keyCount) {
+    auto *st = static_cast<FuxiDpu9State *>(ctx);
+    if (!st) return;
+    const uint32_t n = (keys && keyCount) ? (keyCount < native_dpu::kMaxLayers ? keyCount : native_dpu::kMaxLayers) : 0u;
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint64_t k = keys[i].first ? keys[i].first : uint64_t(keys[i].iova);
+        const uint64_t a = (keys[i].anchorPa && keys[i].anchorPa != k) ? keys[i].anchorPa : 0ull;
+        __atomic_store_n(&st->preparingKeys[i], k, __ATOMIC_RELEASE);
+        __atomic_store_n(&st->preparingAnchors[i], a, __ATOMIC_RELEASE);
+    }
+    for (uint32_t i = n; i < native_dpu::kMaxLayers; ++i) {
+        __atomic_store_n(&st->preparingKeys[i], 0ull, __ATOMIC_RELEASE);
+        __atomic_store_n(&st->preparingAnchors[i], 0ull, __ATOMIC_RELEASE);
+    }
+}
+
+static bool fuxiDpu9PresentWithBackground(void *ctx, const native_dpu::LayerDesc *layers,
+                                          uint32_t layerCount, uint32_t background,
+                                          bool fastFlip, uint64_t *outLatchHint) {
     auto *st = static_cast<FuxiDpu9State *>(ctx);
     if (!st || !st->started) return false;
 
-    const native_dpu::FetchLayout nextLayout = native_dpu::FetchLayout::fromLayers(layers, layerCount);
-    const bool reusePlan = fastFlip && st->hasLayout && !st->blanked && st->lastLayout.matches(nextLayout);
+    /* Zero active layers: render pure border background on LM_0 and detach all previously used pipes. */
+    if (!layers || layerCount == 0u || !hasAnyActiveLayer(layers, layerCount)) {
+        initLm0BlendStages(*st);
+        uint32_t extraFlush = 0u;
+        cleanupRemovedPipes(*st, 0u, 0u, extraFlush);
+        const sm8550_dpu9::rm::Plan emptyPlan{};
+        programCtl0SingleLm(*st, emptyPlan, true, background, extraFlush);
+        st->usedPipeMask = 0u;
+        st->usedMrMask = 0u;
+        st->lastPlan = emptyPlan;
+        st->hasLayout = false;
+        st->blanked = ((background & 0x00ffffffu) == 0u);
+        st->stagedKeyCount = 0u;
+        for (unsigned i = 0; i < native_dpu::kMaxLayers; ++i) {
+            __atomic_store_n(&st->armedKeys[i], 0ull, __ATOMIC_RELEASE);
+            __atomic_store_n(&st->armedAnchors[i], 0ull, __ATOMIC_RELEASE);
+        }
+        clearPreparingKeys(*st);
+        ++st->presents;
+        ++st->fullPrograms;
+        if (outLatchHint && st->io.nowAbs) *outLatchHint = st->io.nowAbs(st->io.cookie);
+        fuxiSyncUbwcDiag();
+        return true;
+    }
+
+    const native_dpu::FetchLayout nextLayout = native_dpu::FetchLayout::fromLayers(layers, layerCount, background);
+    native_dpu::FetchLayout layerMatchLayout = nextLayout;
+    layerMatchLayout.background = st->lastLayout.background;
+    const bool reusePlan = fastFlip && st->hasLayout && !st->blanked && st->lastLayout.matches(layerMatchLayout);
 
     if (reusePlan) {
         uint32_t flushMask = 0u;
@@ -580,16 +974,36 @@ static bool fuxiDpu9Present(void *ctx, const native_dpu::LayerDesc *layers, uint
             programPipeAddresses(*st, a, layers[a.layer]);
             flushMask |= sm8550_dpu9::rm::ctlFlushBit(a.pipe);
         }
+        if (applyBorderColor(*st, background, false)) {
+            flushMask |= kCtlFlushLm0;
+        }
         kickoffCtl0(*st, flushMask);
+        st->lastLayout.background = background;
         ++st->fastFlips;
     } else {
         sm8550_dpu9::rm::Plan plan{};
         if (!validateAndPlan(*st, layers, layerCount, plan)) return false;
+        initLm0BlendStages(*st);
+        uint32_t extraFlush = 0u;
+        cleanupRemovedPipes(*st, plan.pipeMask, plan.mrPipeMask, extraFlush);
+
+        /* Pass 1: program ALL REC0 items first so YSTRIDE0[15:0] is valid before REC1. */
         for (unsigned i = 0; i < plan.count; ++i) {
             const auto &a = plan.items[i];
-            programPipeFull(*st, a, layers[a.layer]);
+            if (a.rect != 0u) continue;
+            const bool hasMr = (plan.mrPipeMask & (1u << a.pipe)) != 0u;
+            programPipeRec0(*st, a, layers[a.layer], hasMr);
         }
-        programCtl0SingleLm(*st, plan, false);
+        /* Pass 2: program ALL SmartDMA v2.5 REC1 items. */
+        for (unsigned i = 0; i < plan.count; ++i) {
+            const auto &a = plan.items[i];
+            if (a.rect != 1u) continue;
+            programPipeRec1(*st, a, layers[a.layer]);
+        }
+
+        programCtl0SingleLm(*st, plan, false, background, extraFlush);
+        st->usedPipeMask = plan.pipeMask;
+        st->usedMrMask = plan.mrPipeMask;
         st->lastPlan = plan;
         st->lastLayout = nextLayout;
         st->hasLayout = true;
@@ -597,23 +1011,35 @@ static bool fuxiDpu9Present(void *ctx, const native_dpu::LayerDesc *layers, uint
         ++st->fullPrograms;
     }
 
+    /* Publish armed keys (successor) BEFORE clearing preparing keys (predecessor),
+     * leaving shownKeys untouched until hardware latch completes in pollLatched(). */
     st->stagedKeyCount = 0u;
     for (uint32_t i = 0; i < layerCount && st->stagedKeyCount < native_dpu::kMaxLayers; ++i) {
         if (!layers[i].active) continue;
-        st->stagedKeys[st->stagedKeyCount++] = layers[i].surface;
-        const uint64_t key = layers[i].surface.first ? layers[i].surface.first : layers[i].iova;
-        st->waitCoord.setLiveSlot(st->stagedKeyCount - 1u, key);
+        const uint32_t slotIdx = st->stagedKeyCount++;
+        st->stagedKeys[slotIdx] = layers[i].surface;
+        const uint64_t key = layers[i].surface.first ? layers[i].surface.first : uint64_t(layers[i].iova);
+        const uint64_t anchor = (layers[i].surface.anchorPa && layers[i].surface.anchorPa != key)
+                                    ? layers[i].surface.anchorPa
+                                    : 0ull;
+        __atomic_store_n(&st->armedKeys[slotIdx], key, __ATOMIC_RELEASE);
+        __atomic_store_n(&st->armedAnchors[slotIdx], anchor, __ATOMIC_RELEASE);
     }
-    for (uint32_t i = st->stagedKeyCount; i < native_dpu::kMaxLayers; ++i)
-        st->waitCoord.setLiveSlot(i, 0u);
+    for (uint32_t i = st->stagedKeyCount; i < native_dpu::kMaxLayers; ++i) {
+        __atomic_store_n(&st->armedKeys[i], 0ull, __ATOMIC_RELEASE);
+        __atomic_store_n(&st->armedAnchors[i], 0ull, __ATOMIC_RELEASE);
+    }
+    clearPreparingKeys(*st);
 
+    /* Sample & clear BOTH data (0x138) and meta (0x12c) UBWC errors on active pipes. */
+    uint32_t checkedMask = 0u;
     for (unsigned i = 0; i < st->lastPlan.count; ++i) {
         const unsigned p = st->lastPlan.items[i].pipe;
-        const uint32_t err = st->io.rdMdp(st->io.cookie, sm8550_dpu9::ssppBase(p) + sm8550_dpu9::kSsppUbwcErrorStatus);
-        if (err) {
-            st->ubwcErrors.observe(p, err);
-            st->io.wrMdp(st->io.cookie, sm8550_dpu9::ssppBase(p) + sm8550_dpu9::kSsppUbwcErrorStatus,
-                         QCOM_DPU9_SSPP_UBWC_ERR_CLEAR);
+        const uint32_t pBit = 1u << p;
+        if (checkedMask & pBit) continue;
+        checkedMask |= pBit;
+        if (st->ubwcPipeMask & pBit) {
+            observeAndClearPipeUbwcErrors(*st, p, true);
         }
     }
 
@@ -629,18 +1055,37 @@ static bool fuxiDpu9Present(void *ctx, const native_dpu::LayerDesc *layers, uint
     return true;
 }
 
+static bool fuxiDpu9Present(void *ctx, const native_dpu::LayerDesc *layers, uint32_t layerCount,
+                            bool fastFlip, uint64_t *outLatchHint) {
+    return fuxiDpu9PresentWithBackground(ctx, layers, layerCount, 0u, fastFlip, outLatchHint);
+}
+
 static bool fuxiDpu9Blank(void *ctx, bool blankOn) {
     auto *st = static_cast<FuxiDpu9State *>(ctx);
     if (!st || !st->started) return false;
     if (blankOn) {
-        programCtl0SingleLm(*st, st->lastPlan, true);
+        if (st->io.vblankSuspend) {
+            st->io.vblankSuspend(st->io.cookie, false);
+        }
+        initLm0BlendStages(*st);
+        uint32_t extraFlush = 0u;
+        cleanupRemovedPipes(*st, 0u, 0u, extraFlush);
+        const sm8550_dpu9::rm::Plan emptyPlan{};
+        programCtl0SingleLm(*st, emptyPlan, true, 0xff000000u, extraFlush);
+        st->usedPipeMask = 0u;
+        st->usedMrMask = 0u;
+        st->lastPlan = emptyPlan;
+        st->hasLayout = false;
         st->blanked = true;
-        for (unsigned i = 0; i < native_dpu::kMaxLayers; ++i) st->waitCoord.setLiveSlot(i, 0u);
-        st->liveKeyCount = 0u;
-        st->stagedKeyCount = 0u;
+        if (clearAllScanoutBusy(*st)) {
+            notifyScanoutReleased(*st);
+        }
     } else {
         st->blanked = false;
         st->hasLayout = false;
+        if (st->io.vblankResume) {
+            st->io.vblankResume(st->io.cookie);
+        }
     }
     return true;
 }
@@ -654,20 +1099,49 @@ static bool fuxiDpu9PollLatched(void *ctx, uint64_t *outConfirmAbs) {
     st->pendingFlushMask = 0u;
     for (uint32_t i = 0; i < st->stagedKeyCount; ++i) st->liveKeys[i] = st->stagedKeys[i];
     st->liveKeyCount = st->stagedKeyCount;
+
+    /* Promote armed -> shown ONLY upon hardware latch completion (PadDpuScanout.inc:2961-2979). */
+    bool released = false;
+    for (unsigned i = 0; i < native_dpu::kMaxLayers; ++i) {
+        const uint64_t nextK = __atomic_load_n(&st->armedKeys[i], __ATOMIC_ACQUIRE);
+        const uint64_t nextA = __atomic_load_n(&st->armedAnchors[i], __ATOMIC_ACQUIRE);
+        const uint64_t prevK = __atomic_load_n(&st->shownKeys[i], __ATOMIC_ACQUIRE);
+        const uint64_t prevA = __atomic_load_n(&st->shownAnchors[i], __ATOMIC_ACQUIRE);
+        if ((prevK && prevK != nextK) || (prevA && prevA != nextA)) {
+            released = true;
+        }
+        __atomic_store_n(&st->shownKeys[i], nextK, __ATOMIC_RELEASE);
+        __atomic_store_n(&st->shownAnchors[i], nextA, __ATOMIC_RELEASE);
+        __atomic_store_n(&st->armedKeys[i], 0ull, __ATOMIC_RELEASE);
+        __atomic_store_n(&st->armedAnchors[i], 0ull, __ATOMIC_RELEASE);
+        st->waitCoord.setLiveSlot(i, nextK);
+    }
+
     ++st->latches;
     if (outConfirmAbs && st->io.nowAbs) *outConfirmAbs = st->io.nowAbs(st->io.cookie);
     fuxiSyncUbwcDiag();
-    if (st->waitCoord.scanoutReleased()) {
-#ifndef QCOM_DPU9_FUXI_HOST_TEST
-        if (&native_dpu_scanout_released) native_dpu_scanout_released();
-#endif
+    if (released || st->waitCoord.scanoutReleased()) {
+        if (st->io.scanoutReleased) {
+            st->io.scanoutReleased(st->io.cookie);
+        }
     }
     return true;
 }
 
 static bool fuxiDpu9ScanoutBusy(void *ctx, uint64_t surfaceKey) {
     auto *st = static_cast<const FuxiDpu9State *>(ctx);
-    return st ? st->waitCoord.scanoutBusy(surfaceKey) : false;
+    if (!st || !surfaceKey) return false;
+    for (unsigned i = 0; i < native_dpu::kMaxLayers; ++i) {
+        if (__atomic_load_n(&st->preparingKeys[i], __ATOMIC_ACQUIRE) == surfaceKey ||
+            __atomic_load_n(&st->preparingAnchors[i], __ATOMIC_ACQUIRE) == surfaceKey ||
+            __atomic_load_n(&st->armedKeys[i], __ATOMIC_ACQUIRE) == surfaceKey ||
+            __atomic_load_n(&st->armedAnchors[i], __ATOMIC_ACQUIRE) == surfaceKey ||
+            __atomic_load_n(&st->shownKeys[i], __ATOMIC_ACQUIRE) == surfaceKey ||
+            __atomic_load_n(&st->shownAnchors[i], __ATOMIC_ACQUIRE) == surfaceKey) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static void fuxiDpu9ScanoutReleased(void *ctx) {
@@ -683,6 +1157,12 @@ static uint32_t fuxiDpu9ActiveScanoutKeys(void *ctx, native_dpu::SurfaceKey *out
     return n;
 }
 
+static uint32_t fuxiDpu9FrameCounter(void *ctx) {
+    auto *st = static_cast<const FuxiDpu9State *>(ctx);
+    if (!st || !st->started || !st->io.rdMdp) return 0u;
+    return st->io.rdMdp(st->io.cookie, QCOM_DPU9_INTF1_BASE + QCOM_DPU9_INTF_TEAR_INT_COUNT);
+}
+
 /* Strictly locked 120 Hz: reject every non-120 Hz refresh rate request. */
 static bool fuxiDpu9SetRefreshRate(void *ctx, uint32_t hz) {
     auto *st = static_cast<const FuxiDpu9State *>(ctx);
@@ -695,7 +1175,7 @@ static uint32_t fuxiDpu9GetRefreshRate(void *ctx) {
 }
 
 const NativeDpuBackendOps gFuxiDpu9Ops = {
-    native_dpu::kBackendAbiVersion,
+    native_dpu::kBackendAbiVersionV2,
     sizeof(NativeDpuBackendOps),
     native_dpu::kCapMultiLayer |
         native_dpu::kCapSmartDma |
@@ -704,8 +1184,10 @@ const NativeDpuBackendOps gFuxiDpu9Ops = {
         native_dpu::kCap10BitL10r |
         native_dpu::kCapFp16Rgha |
         native_dpu::kCapUbwcDirect |
+        native_dpu::kCapUbwcCompanion |
         native_dpu::kCapFastFlip |
-        native_dpu::kCapSmmuLeafAudit,
+        native_dpu::kCapSmmuLeafAudit |
+        native_dpu::kCapDefaultMultiLayer,
     "sm8550-dpu9-fuxi-120hz",
     &gFuxiDpu9,
     fuxiDpu9Start,
@@ -721,10 +1203,15 @@ const NativeDpuBackendOps gFuxiDpu9Ops = {
     fuxiDpu9SetRefreshRate,
     fuxiDpu9GetRefreshRate,
     nullptr,
+    fuxiDpu9PresentWithBackground,
+    fuxiDpu9FrameCounter,
+    fuxiDpu9ReserveScanout,
+    native_dpu::kMaxAllowedSlotMask, // 0x0fffU: all 12 internal slots (fuxi has no DP; WB slot 12 untouched)
+    native_dpu::kMaxLayers,          // default 4 layers (dpu-layers=1 remains boot-arg opt-out)
 };
 
 constexpr unsigned kUbwcMaxEntries = 64u;
-constexpr unsigned kScanoutMaxSlots = 8u;
+constexpr unsigned kScanoutMaxSlots = 16u;
 
 struct UbwcRegistryEntry {
     uint64_t physical = 0u;
@@ -862,6 +1349,35 @@ bool native_adreno_note_ubwc_companion(uint64_t anchor_pa, void *companion_desc,
     return ok;
 }
 
+bool native_dpu_query_ubwc_surface(uint64_t anchor_pa, uint32_t *out_total_bytes,
+                                   uint32_t *out_pixel_offset, uint32_t *out_pixel_pitch,
+                                   uint32_t *out_flag_pitch) {
+    if (!anchor_pa) return false;
+#ifndef QCOM_DPU9_FUXI_HOST_TEST
+    if (!gUbwcLock) return false;
+#endif
+    bool found = false;
+    uint32_t total = 0u, off = 0u, pitch = 0u, flag = 0u;
+    ubwcLock();
+    for (const auto &e : gUbwcEntries) {
+        if (e.physical == anchor_pa) {
+            total = e.totalBytes;
+            off = e.pixelOffset;
+            pitch = e.pixelPitch;
+            flag = e.flagPitch;
+            found = true;
+            break;
+        }
+    }
+    ubwcUnlock();
+    if (!found) return false;
+    if (out_total_bytes) *out_total_bytes = total;
+    if (out_pixel_offset) *out_pixel_offset = off;
+    if (out_pixel_pitch) *out_pixel_pitch = pitch;
+    if (out_flag_pitch) *out_flag_pitch = flag;
+    return true;
+}
+
 void native_adreno_clear_ubwc_surface(uint64_t first_pa) {
     if (!first_pa) return;
 #ifndef QCOM_DPU9_FUXI_HOST_TEST
@@ -955,6 +1471,75 @@ bool native_dpu_ubwc_companion_matches(uint64_t anchor_pa, const IOMemoryDescrip
     }
     ubwcUnlock();
     return (found == cur_active) && (!found || cur == comp_desc);
+}
+#endif
+
+#ifdef QCOM_DPU9_FUXI_HOST_TEST
+void qcom_dpu9_fuxi_host_reset(const qcom_dpu9_fuxi_host_io_t *io) {
+    gFuxiDpu9 = {};
+    memset(gUbwcEntries, 0, sizeof(gUbwcEntries));
+    memset(gScanoutSlotPa, 0, sizeof(gScanoutSlotPa));
+    gUbwcEntryCount = 0u;
+    if (io) {
+        gFuxiDpu9.io = {
+            io->cookie,
+            io->rd_mdss,
+            io->wr_mdss,
+            io->rd_mdp,
+            io->wr_mdp,
+            io->now_abs,
+            io->fdt_hbb,
+            io->barrier,
+            io->vblank_suspend,
+            io->vblank_resume,
+            io->scanout_released,
+        };
+    }
+}
+
+void qcom_dpu9_fuxi_host_exercise_rec1_and_ext4(uint32_t rec0_iova, uint32_t rec0_stride,
+                                                uint32_t rec1_iova, uint32_t rec1_stride,
+                                                bool time_mx, uint32_t dma4_iova) {
+    /* Exercise SmartDMA v2.5 REC0+REC1 on DMA0 (pipe 4) + DMA4 (pipe 8 -> CTL_LAYER_EXT4 0x00b8). */
+    initLm0BlendStages(gFuxiDpu9);
+    native_dpu::LayerDesc l0{};
+    l0.active = true; l0.mrEligible = true; l0.format = native_dpu::kFmtBgra8;
+    l0.stride = rec0_stride; l0.iova = rec0_iova;
+    l0.geom = {0, 0, 200, 100, 0, 0, 200, 100};
+
+    native_dpu::LayerDesc l1{};
+    l1.active = true; l1.mrEligible = true; l1.format = native_dpu::kFmtBgra8;
+    l1.stride = rec1_stride; l1.iova = rec1_iova;
+    l1.geom = {16, 32, 300, 120, 0, 200, 300, 120};
+
+    native_dpu::LayerDesc l2{};
+    l2.active = true; l2.mrEligible = true; l2.format = native_dpu::kFmtBgra8;
+    l2.stride = 400; l2.iova = dma4_iova;
+    l2.geom = {0, 0, 100, 100, 500, 500, 100, 100};
+
+    sm8550_dpu9::rm::Plan plan{};
+    const uint8_t mrMode = time_mx ? uint8_t(sm8550_dpu9::rm::kTimeMx) : uint8_t(sm8550_dpu9::rm::kParallel);
+    plan.count = 3u;
+    plan.activeMask = 0x7u;
+    plan.pipeMask = (1u << 4) | (1u << 8); // DMA0 + DMA4
+    plan.mrPipeMask = (1u << 4);
+    plan.mrMode[4] = mrMode;
+    plan.usesDma45 = true;
+    plan.usesMr = true;
+    plan.items[0] = {4u, 0u, 0u, 0u, 5u, mrMode, 0u, 200u, 0u, 100u};
+    plan.items[1] = {4u, 1u, 1u, 0u, 6u, mrMode, 0u, 300u, 200u, 320u};
+    plan.items[2] = {8u, 0u, 2u, 0u, 7u, sm8550_dpu9::rm::kSolo, 500u, 600u, 500u, 600u};
+
+    uint32_t extraFlush = 0u;
+    cleanupRemovedPipes(gFuxiDpu9, plan.pipeMask, plan.mrPipeMask, extraFlush);
+    programPipeRec0(gFuxiDpu9, plan.items[0], l0, true);
+    programPipeRec0(gFuxiDpu9, plan.items[2], l2, false);
+    programPipeRec1(gFuxiDpu9, plan.items[1], l1);
+    programCtl0SingleLm(gFuxiDpu9, plan, false, 0xff224466u, extraFlush);
+    gFuxiDpu9.usedPipeMask = plan.pipeMask;
+    gFuxiDpu9.usedMrMask = plan.mrPipeMask;
+    gFuxiDpu9.lastPlan = plan;
+    gFuxiDpu9.hasLayout = false;
 }
 #endif
 

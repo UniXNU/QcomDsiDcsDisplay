@@ -251,29 +251,68 @@ static void test_standby_sleep_and_wake_restores_120hz(void)
 
     init_mock_dsi(&m, &dma);
     qcom_e6_panel_init(&panel, &dma, QCOM_E6_BL_NORMAL_MAX_DBV);
+
+    /* Verify smooth dimming DCS 0x53 (0x28 ON / 0x20 OFF). */
+    assert(qcom_e6_set_dimming(&panel, true) == QCOM_DSI_OK);
+    assert(panel.dimming_enabled && panel.dimming_writes == 1u);
+    assert(m.log_count == 1u && !m.log[0].low_power && m.log[0].words[0] == 0x80152853u);
+    assert(qcom_e6_set_dimming(&panel, false) == QCOM_DSI_OK);
+    assert(!panel.dimming_enabled && panel.dimming_writes == 2u);
+    assert(m.log_count == 2u && !m.log[1].low_power && m.log[1].words[0] == 0x80152053u);
+    assert(qcom_e6_set_dimming(&panel, true) == QCOM_DSI_OK); /* leave ON to test wake restore */
+
     assert(qcom_e6_set_dbv(&panel, 0x555u) == QCOM_DSI_OK);
     m.log_count = 0u;
+    m.total_delay_us = 0u;
 
-    /* Sleep with Display Off (28) + Sleep In (10) in LP mode. */
+    /* Verify exact 8-cmd MiCode m3_panel_common.dtsi:1-11 off sequence table. */
+    size_t off_count = 0u;
+    const qcom_dsi_dcs_cmd_t *off_tbl = qcom_e6_off_cmds(&off_count);
+    assert(off_tbl != NULL && off_count == QCOM_E6_OFF_CMD_COUNT);
+
+    /* Sleep with MiCode 8-cmd off sequence + Sleep In (10) in LP mode (9 commands total). */
     assert(qcom_e6_standby_sleep(&panel, true) == QCOM_DSI_OK);
     assert(!panel.awake && panel.deep_slept && !panel.locked_120hz);
-    assert(m.log_count == 2u);
-    assert(m.log[0].low_power && m.log[0].words[0] == 0x80050028u);
-    assert(m.log[1].low_power && m.log[1].words[0] == 0x80050010u);
+    assert(m.log_count == 9u);
+    const struct {
+        size_t words;
+        uint32_t w0;
+        uint32_t w1;
+    } exp_off[9] = {
+        {2u, 0xc0390003u, 0xff5a5af0u}, /* 1. 39: F0 5A 5A */
+        {1u, 0x80050028u, 0x00000000u}, /* 2. 05: 28 (Display Off, 20 ms) */
+        {2u, 0xc0390004u, 0x984e00b0u}, /* 3. 39: B0 00 4E 98 */
+        {2u, 0xc0390004u, 0x80090198u}, /* 4. 39: 98 01 09 80 */
+        {2u, 0xc0390004u, 0xf60f00b0u}, /* 5. 39: B0 00 0F F6 */
+        {1u, 0x801502f6u, 0x00000000u}, /* 6. 15: F6 02 */
+        {1u, 0x80150ff7u, 0x00000000u}, /* 7. 15: F7 0F */
+        {2u, 0xc0390003u, 0xffa5a5f0u}, /* 8. 39: F0 A5 A5 (100 ms) */
+        {1u, 0x80050010u, 0x00000000u}, /* 9. 05: 10 (Sleep In, 120 ms) */
+    };
+    for (size_t i = 0; i < 9u; ++i) {
+        assert(m.log[i].low_power);
+        assert(m.log[i].word_count == exp_off[i].words);
+        assert(m.log[i].words[0] == exp_off[i].w0);
+        if (exp_off[i].words == 2u) {
+            assert(m.log[i].words[1] == exp_off[i].w1);
+        }
+    }
+    assert(m.total_delay_us >= 240000u); /* 20ms + 100ms + 120ms */
 
-    /* Wake must send LP 11 -> LP 29 -> 9 HS 120 Hz + TE commands -> HS 51 05 55 restore. */
+    /* Wake must send LP 11 -> LP 29 -> 9 HS 120 Hz + TE -> HS 53 28 (dimming) -> HS 51 05 55 restore. */
     m.log_count = 0u;
     assert(qcom_e6_standby_wake(&panel) == QCOM_DSI_OK);
-    assert(panel.awake && !panel.deep_slept && panel.locked_120hz);
+    assert(panel.awake && !panel.deep_slept && panel.locked_120hz && panel.dimming_enabled);
     assert(panel.lock_120hz_count == 1u);
     assert(panel.wake_count == 1u);
-    assert(m.log_count == 12u);
+    assert(m.log_count == 13u);
     assert(m.log[0].low_power && m.log[0].words[0] == 0x80050011u);
     assert(m.log[1].low_power && m.log[1].words[0] == 0x80050029u);
     assert(!m.log[2].low_power && m.log[2].words[0] == 0xc0390003u && m.log[2].words[1] == 0xff5a5af0u);
     assert(!m.log[3].low_power && m.log[3].words[0] == 0x80150060u); /* 120 Hz restored! */
     assert(!m.log[10].low_power && m.log[10].words[0] == 0x80150035u); /* TE ON restored! */
-    assert(!m.log[11].low_power && m.log[11].words[0] == 0xc0390003u && m.log[11].words[1] == 0xff550551u);
+    assert(!m.log[11].low_power && m.log[11].words[0] == 0x80152853u); /* Smooth dimming restored! */
+    assert(!m.log[12].low_power && m.log[12].words[0] == 0xc0390003u && m.log[12].words[1] == 0xff550551u);
 }
 
 static void test_backlight_curve_and_dcs51(void)
@@ -434,6 +473,17 @@ static void test_dpu9_120hz_te_vblank(void)
     assert((m.mdp_regs[QCOM_DPU9_INTF1_TEAR_INTR_EN / 4u] & QCOM_DPU9_TEAR_IRQ_RD_PTR) == 0u);
     qcom_dpu9_cmd_vblank_resume(&vb);
     assert((m.mdp_regs[QCOM_DPU9_INTF1_TEAR_INTR_EN / 4u] & QCOM_DPU9_TEAR_IRQ_RD_PTR) != 0u);
+
+    /* Sleep In suspend with reset_te=true clears TE state -> resume MUST reprogram 120 Hz TE! */
+    qcom_dpu9_cmd_vblank_suspend_te(&vb, true);
+    assert(vb.te_reset_pending == 1u);
+    m.mdp_regs[(QCOM_DPU9_INTF1_BASE + QCOM_DPU9_INTF_TEAR_CHECK_EN) / 4u] = 0u;
+    m.mdp_regs[(QCOM_DPU9_INTF1_BASE + QCOM_DPU9_INTF_TEAR_SYNC_CFG) / 4u] = 0u;
+    qcom_dpu9_cmd_vblank_resume(&vb);
+    assert(vb.te_reset_pending == 0u);
+    assert(m.mdp_regs[(QCOM_DPU9_INTF1_BASE + QCOM_DPU9_INTF_TEAR_CHECK_EN) / 4u] == 1u);
+    assert(m.mdp_regs[(QCOM_DPU9_INTF1_BASE + QCOM_DPU9_INTF_TEAR_SYNC_CFG) / 4u] == te.sync_config_vsync);
+    assert((m.mdp_regs[QCOM_DPU9_INTF1_TEAR_INTR_EN / 4u] & QCOM_DPU9_TEAR_IRQ_RD_PTR) != 0u);
 }
 
 static void test_ubwc4_and_qseed4_packing(void)
@@ -446,18 +496,27 @@ static void test_ubwc4_and_qseed4_packing(void)
     assert(qcom_dpu9_encode_sspp_fetch_config(16u) == 0x000c0087u);
     assert(qcom_dpu9_encode_sspp_fetch_config(15u) == 0x00080087u);
 
-    /* VIG0 QSEED4 v3.2 downscale plan: V57AP 1206x2622 -> Samsung E6 1080x2400. */
+    /* VIG0 QSEED4 v3.2 downscale plan (UniXNU-caihong pixel-center InitPhase & preload): 1206x2622 -> 1080x2400. */
     qcom_dpu9_qseed4_plan_t plan;
     assert(qcom_dpu9_plan_vig0_qseed4(1206u, 2622u, 1080u, 2400u, 0x237ffu, &plan));
     assert(plan.enabled);
     assert(plan.phase_step_x == 0x0023bbbbu);
     assert(plan.phase_step_y == 0x0022f5c2u);
-    assert(plan.preload == 0x02040204u);
-    assert((plan.qseed_op_mode & 1u) != 0u);          /* QSEED4_EN */
-    assert(((plan.qseed_op_mode >> 16) & 3u) == 3u);  /* DPU_SCALE_BIL */
-    assert((plan.qseed_op_mode & (1u << 14)) != 0u);  /* 8-bit non-DX */
+    assert(plan.init_phase_x == 0x00021dddu);
+    assert(plan.init_phase_y == 0x0001bae1u);
+    assert(plan.preload == 0x03070307u);
+    assert(plan.qseed_op_mode == (1u | (3u << 16) | (1u << 14) | (1u << 10) | (1u << 29)));
 
-    /* 1:1 native 1080x2400 disables QSEED4 cleanly. */
+    /* YUV 4:2:0 (even 1:1 unscaled) MUST enable QSEED4 with half-res UV phase/step/opMode. */
+    assert(qcom_dpu9_plan_qseed4_ex(1080u, 2400u, 1080u, 2400u, true, false, &plan));
+    assert(plan.enabled);
+    assert(plan.phase_step_x == (1u << 21));
+    assert(plan.uv_phase_step_x == (1u << 20));
+    assert(plan.uv_phase_step_y == (1u << 20));
+    assert(plan.uv_req_w == 540u && plan.uv_req_h == 1200u);
+    assert(plan.qseed_op_mode == (1u | (3u << 16) | (1u << 14) | (1u << 12) | (3u << 24)));
+
+    /* 1:1 native 1080x2400 RGB disables QSEED4 cleanly. */
     assert(qcom_dpu9_plan_vig0_qseed4(1080u, 2400u, 1080u, 2400u, 0x237ffu, &plan));
     assert(!plan.enabled);
     assert(plan.qseed_op_mode == 0u);
