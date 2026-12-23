@@ -233,6 +233,7 @@ typedef struct {
     volatile uint8_t *mdss_va;
     IOMemoryMap *mdp_map;
     volatile uint8_t *mdp_va;
+    bool te_programmed;
     qcom_dpu9_cmd_vblank_t vb;
 } qcom_dpu9_kernel_vblank_t;
 
@@ -313,10 +314,9 @@ void qcom_dpu9_cmd_vblank_probe(void)
     qcom_dpu9_vblank_io_t io = {k, k_vb_rd_mdss, k_vb_rd_mdp, k_vb_wr_mdp, k_vb_now_abs, k_vb_barrier};
     qcom_dpu9_cmd_vblank_init(&k->vb, &io);
 
-    /* Lock INTF_1 TE tearcheck to 120 Hz before unmasking GIC SPI 83. */
-    (void)qcom_dpu9_cmd_te_program_120hz(&k->vb, QCOM_E6_PANEL_HEIGHT, QCOM_E6_VTOTAL,
-                                         QCOM_E6_TE_PIN_SELECT);
-
+    /* Defer INTF_1 TEAR_CHECK reprogramming until DPU9 actually arms vblank
+     * (sheng_dpu_vblank_arm(true)) so UEFI cont_splash keeps refreshing the
+     * Samsung E6 CMD-mode panel throughout early boot and diagnostics. */
     const uint32_t cur_en = k_vb_rd_mdp(k, QCOM_DPU9_INTF1_TEAR_INTR_EN);
     k_vb_wr_mdp(k, QCOM_DPU9_INTF1_TEAR_INTR_EN, cur_en & ~QCOM_DPU9_TEAR_IRQ_RD_PTR);
     k_vb_wr_mdp(k, QCOM_DPU9_INTF1_TEAR_INTR_CLR, QCOM_DPU9_TEAR_IRQ_RD_PTR);
@@ -330,8 +330,8 @@ void qcom_dpu9_cmd_vblank_probe(void)
     }
 
     __atomic_store_n(&g_kernel_vb, k, __ATOMIC_RELEASE);
-    IOLog("qcom-dpu9-vblank: INTF_1 CMD-mode 120 Hz TE armed on GIC SPI %u (vsync_cnt=%u)\n",
-          QCOM_DPU9_MDSS_GIC_SPI, k->vb.te.vsync_count);
+    IOLog("qcom-dpu9-vblank: INTF_1 CMD-mode 120 Hz TE attached on GIC SPI %u (tearcheck deferred)\n",
+          QCOM_DPU9_MDSS_GIC_SPI);
 }
 
 int sheng_dpu_vblank_register(void (*cb)(void *), void *ctx)
@@ -344,6 +344,13 @@ void sheng_dpu_vblank_arm(bool enable)
 {
     qcom_dpu9_kernel_vblank_t *k = __atomic_load_n(&g_kernel_vb, __ATOMIC_ACQUIRE);
     if (k) {
+        if (enable && !k->te_programmed) {
+            (void)qcom_dpu9_cmd_te_program_120hz(&k->vb, QCOM_E6_PANEL_HEIGHT, QCOM_E6_VTOTAL,
+                                                 QCOM_E6_TE_PIN_SELECT);
+            k->te_programmed = true;
+            IOLog("qcom-dpu9-vblank: INTF_1 CMD-mode 120 Hz TE programmed (vsync_cnt=%u)\n",
+                  k->vb.te.vsync_count);
+        }
         qcom_dpu9_cmd_vblank_arm(&k->vb, enable);
     }
 }
