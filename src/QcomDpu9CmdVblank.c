@@ -345,11 +345,23 @@ void sheng_dpu_vblank_arm(bool enable)
     qcom_dpu9_kernel_vblank_t *k = __atomic_load_n(&g_kernel_vb, __ATOMIC_ACQUIRE);
     if (k) {
         if (enable && !k->te_programmed) {
-            (void)qcom_dpu9_cmd_te_program_120hz(&k->vb, QCOM_E6_PANEL_HEIGHT, QCOM_E6_VTOTAL,
-                                                 QCOM_E6_TE_PIN_SELECT);
+            const uint32_t tear_en = k_vb_rd_mdp(k, QCOM_DPU9_INTF1_BASE + QCOM_DPU9_INTF_TEAR_CHECK_EN);
+            if ((tear_en & 1u) != 0u) {
+                /* Preserve UEFI cont_splash INTF_1 TEAR_CHECK configuration:
+                 * overwriting VSYNC_SEL/SYNC_CFG/SYNC_HEIGHT stalls CTL_0 flush latch on fuxi. */
+                const uint32_t vsel = k_vb_rd_mdp(k, QCOM_DPU9_INTF1_BASE + QCOM_DPU9_INTF_TEAR_VSYNC_SEL);
+                const uint32_t scfg = k_vb_rd_mdp(k, QCOM_DPU9_INTF1_BASE + QCOM_DPU9_INTF_TEAR_SYNC_CFG);
+                const uint32_t shgt = k_vb_rd_mdp(k, QCOM_DPU9_INTF1_BASE + QCOM_DPU9_INTF_TEAR_SYNC_HEIGHT);
+                const uint32_t rdpt = k_vb_rd_mdp(k, QCOM_DPU9_INTF1_BASE + QCOM_DPU9_INTF_TEAR_RD_PTR_IRQ);
+                IOLog("qcom-dpu9-vblank: preserving INTF_1 TE (vsel=%u scfg=0x%x shgt=%u rdptr=%u)\n",
+                      vsel, scfg, shgt, rdpt);
+            } else {
+                (void)qcom_dpu9_cmd_te_program_120hz(&k->vb, QCOM_E6_PANEL_HEIGHT, QCOM_E6_VTOTAL,
+                                                     QCOM_E6_TE_PIN_SELECT);
+                IOLog("qcom-dpu9-vblank: INTF_1 CMD-mode 120 Hz TE programmed (vsync_cnt=%u)\n",
+                      k->vb.te.vsync_count);
+            }
             k->te_programmed = true;
-            IOLog("qcom-dpu9-vblank: INTF_1 CMD-mode 120 Hz TE programmed (vsync_cnt=%u)\n",
-                  k->vb.te.vsync_count);
         }
         qcom_dpu9_cmd_vblank_arm(&k->vb, enable);
     }
