@@ -99,6 +99,7 @@ typedef struct {
     bool enabled;
     volatile uint32_t armed;
     volatile uint32_t suspended;
+    volatile uint32_t te_reset_pending;
     volatile uint32_t faulted;
     volatile uint32_t spurious;
     volatile uint64_t irq_count;
@@ -126,6 +127,7 @@ void qcom_dpu9_cmd_vblank_init(qcom_dpu9_cmd_vblank_t *vb, const qcom_dpu9_vblan
 int qcom_dpu9_cmd_vblank_register(qcom_dpu9_cmd_vblank_t *vb, qcom_dpu9_vblank_cb_t cb, void *ctx);
 void qcom_dpu9_cmd_vblank_arm(qcom_dpu9_cmd_vblank_t *vb, bool enable);
 void qcom_dpu9_cmd_vblank_suspend(qcom_dpu9_cmd_vblank_t *vb);
+void qcom_dpu9_cmd_vblank_suspend_te(qcom_dpu9_cmd_vblank_t *vb, bool reset_te);
 void qcom_dpu9_cmd_vblank_resume(qcom_dpu9_cmd_vblank_t *vb);
 uint64_t qcom_dpu9_cmd_vblank_last_abs(const qcom_dpu9_cmd_vblank_t *vb);
 
@@ -134,6 +136,8 @@ void qcom_dpu9_cmd_vblank_isr(void *ctx);
 
 #if defined(KERNEL) || defined(XNU_KERNEL_PRIVATE)
 void qcom_dpu9_cmd_vblank_probe(void);
+void qcom_dpu9_cmd_vblank_kernel_suspend(bool reset_te);
+void qcom_dpu9_cmd_vblank_kernel_resume(void);
 int sheng_dpu_vblank_register(void (*cb)(void *), void *ctx);
 void sheng_dpu_vblank_arm(bool enable);
 uint64_t sheng_dpu_vblank_last_abs(void);
