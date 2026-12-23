@@ -497,4 +497,9 @@ extern "C" void qcom_dsi_backlight_probe(void) {
     qcom_dsi_backlight_start();
 }
 
+extern "C" void sheng_backlight_policy_refresh(void) {
+    QcomDsiBacklight *bl = __atomic_load_n(&QcomDsiBacklight::gInstance, __ATOMIC_ACQUIRE);
+    (void)bl;
+}
+
 #endif /* KERNEL || XNU_KERNEL_PRIVATE */
