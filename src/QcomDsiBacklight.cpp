@@ -1,0 +1,500 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// AppleARMBacklight publisher backed by QcomSamsungE6Panel (MIPI DCS 0x51 + 120 Hz wake restore).
+
+#include "QcomDsiBacklight.h"
+
+extern "C" {
+volatile int32_t native_backlight_stats[16];
+
+uint32_t qcom_dsi_backlight_dbv_for_nits(int32_t nits_q16, uint32_t max_dbv)
+{
+    if (nits_q16 <= 0) {
+        return 0u;
+    }
+    const int64_t min_fixed = (int64_t)QCOM_DSI_BL_MIN_NITS << 16;
+    const int64_t max_fixed = (int64_t)QCOM_DSI_BL_MAX_NITS << 16;
+    if (nits_q16 <= min_fixed) {
+        return QCOM_E6_BL_MIN_DBV;
+    }
+    if (nits_q16 >= max_fixed) {
+        return qcom_e6_brightness_to_dbv(QCOM_E6_BL_NORM_MAX, max_dbv);
+    }
+    const uint32_t norm = (uint32_t)(((uint64_t)(nits_q16 - min_fixed) * QCOM_E6_BL_NORM_MAX) /
+                                     (uint64_t)(max_fixed - min_fixed));
+    return qcom_e6_brightness_to_dbv(norm ? norm : 1u, max_dbv);
+}
+}
+
+#if defined(KERNEL) || defined(XNU_KERNEL_PRIVATE)
+
+#include <IOKit/IOPlatformExpert.h>
+#include <IOKit/IOService.h>
+#include <IOKit/IOTimerEventSource.h>
+#include <IOKit/IOWorkLoop.h>
+#include <kern/clock.h>
+#include <libkern/OSKextLib.h>
+#include <libkern/c++/OSData.h>
+#include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSString.h>
+#include <libkern/c++/OSSymbol.h>
+#include <mach/kmod.h>
+#include <pexpert/pexpert.h>
+#include <string.h>
+
+extern "C" {
+extern kmod_info_t g_kernel_kmod_info;
+uint64_t mach_continuous_time(void);
+void fuxi_cpufreq_display_power(bool on) __attribute__((weak_import));
+void fuxi_gpu_display_power(bool on) __attribute__((weak_import));
+void fuxi_wifi_display_power(bool on) __attribute__((weak_import));
+void fuxi_touch_display_power(bool on) __attribute__((weak_import));
+void fuxi_sensors_display_power(int on) __attribute__((weak_import));
+void fuxi_gnss_display_power(bool on) __attribute__((weak_import));
+void qcom_dsi_backlight_static_init(void) __asm__("__GLOBAL__sub_I_QcomDsiBacklight.cpp");
+}
+
+namespace {
+
+constexpr uint32_t kMaxDbv = QCOM_E6_BL_EXTENDED_MAX_DBV;
+constexpr uint32_t kMinDbv = QCOM_E6_BL_MIN_DBV;
+
+qcom_samsung_e6_panel_t gPanel;
+volatile uint32_t gLastLit = QCOM_E6_BL_DEFAULT_DBV;
+volatile bool gDisplayPowered = true;
+volatile uint64_t gDisplayOnTs = 0u;
+volatile bool gSliderAuthoritative = false;
+volatile bool gReqScheduled = false;
+volatile bool gForceSend = false;
+volatile uint64_t gRequest = 0u;
+uint32_t gLastSentDbv = 0xffffffffu;
+uint64_t gQuietUntil = 0u;
+
+void failInit(int step, int error) {
+    native_backlight_stats[9] = error;
+    native_backlight_stats[0] = -step;
+    printf("[qcom-dsi-bl] setup failed step=%d error=%d\n", step, error);
+}
+
+int sendDbv(uint32_t dbv) {
+    if (gQuietUntil && mach_absolute_time() < gQuietUntil) return -1;
+    const int rc = qcom_e6_set_dbv(&gPanel, dbv);
+    if (rc != QCOM_DSI_OK) {
+        native_backlight_stats[8] = native_backlight_stats[8] + 1;
+        native_backlight_stats[9] = rc;
+        if (rc == QCOM_DSI_ERR_LINK_POST_ERR || rc == QCOM_DSI_ERR_TIMEOUT) {
+            uint64_t delta = 0;
+            nanoseconds_to_absolutetime(NSEC_PER_SEC, &delta);
+            gQuietUntil = mach_absolute_time() + delta;
+        }
+        return rc;
+    }
+    native_backlight_stats[7] = native_backlight_stats[7] + 1;
+    native_backlight_stats[2] = (int32_t)dbv;
+    if (gPanel.dma && (int32_t)gPanel.dma->stats.max_tx_us > native_backlight_stats[10]) {
+        native_backlight_stats[10] = (int32_t)gPanel.dma->stats.max_tx_us;
+    }
+    return 0;
+}
+
+} // namespace
+
+class QcomDsiBacklight : public IOService {
+    OSDeclareDefaultStructors(QcomDsiBacklight)
+    IOWorkLoop *loop = nullptr;
+    IOTimerEventSource *fade = nullptr, *request = nullptr, *retry = nullptr, *sleepPower = nullptr;
+    unsigned retries = 0;
+    uint32_t level = 0, from = 0, to = 0;
+    uint64_t start = 0, period = 0;
+
+    static uint64_t now() { return mach_absolute_time(); }
+
+    void applyDbv(uint32_t value) {
+        const bool powered = __atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE);
+        const uint32_t clamped = (!value && !powered) ? 0u
+            : (value < kMinDbv ? kMinDbv : value > kMaxDbv ? kMaxDbv : value);
+        const bool force = __atomic_exchange_n(&gForceSend, false, __ATOMIC_ACQ_REL);
+        if (!force && clamped == gLastSentDbv) {
+            retries = 0;
+            retry->cancelTimeout();
+            return;
+        }
+        if (sendDbv(clamped) != 0) {
+            if (retries++ < 50u) retry->setTimeoutMS(200);
+        } else {
+            gLastSentDbv = clamped;
+            retries = 0;
+            retry->cancelTimeout();
+        }
+    }
+
+    static void retryFired(OSObject *owner, IOTimerEventSource *) {
+        if (auto *self = static_cast<QcomDsiBacklight *>(owner)) self->applyDbv(self->level);
+    }
+
+    static void fadeStep(OSObject *owner, IOTimerEventSource *sender) {
+        auto *self = static_cast<QcomDsiBacklight *>(owner);
+        if (!self) return;
+        const uint64_t elapsed = now() - self->start;
+        uint32_t next = self->to;
+        if (elapsed < self->period) {
+            next = (uint32_t)((int64_t)self->from +
+                              ((int64_t)self->to - (int64_t)self->from) * (int64_t)elapsed / (int64_t)self->period);
+        }
+        if (next != self->level || __atomic_load_n(&gForceSend, __ATOMIC_ACQUIRE)) {
+            self->level = next;
+            self->retries = 0;
+            self->applyDbv(next);
+        }
+        if (next != self->to) sender->setTimeoutMS(QCOM_DSI_BL_FADE_STEP_MS);
+    }
+
+    void beginFade(uint32_t goal, uint32_t milliseconds) {
+        fade->cancelTimeout();
+        from = level;
+        to = goal;
+        start = now();
+        nanoseconds_to_absolutetime((uint64_t)milliseconds * NSEC_PER_MSEC, &period);
+        fadeStep(this, fade);
+    }
+
+    static void requestFired(OSObject *owner, IOTimerEventSource *) {
+        auto *self = static_cast<QcomDsiBacklight *>(owner);
+        if (!self) return;
+        __atomic_store_n(&gReqScheduled, false, __ATOMIC_RELEASE);
+        const uint64_t req = __atomic_exchange_n(&gRequest, 0ull, __ATOMIC_ACQUIRE);
+        if (req >> 63) {
+            self->beginFade((uint32_t)(req >> 16) & 0xffffu, (uint32_t)req & 0xffffu);
+        }
+    }
+
+    static void sleepPowerFired(OSObject *, IOTimerEventSource *) {
+        if (!__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE)) {
+            if (&fuxi_cpufreq_display_power) fuxi_cpufreq_display_power(false);
+            if (&fuxi_gpu_display_power) fuxi_gpu_display_power(false);
+            if (&fuxi_wifi_display_power) fuxi_wifi_display_power(false);
+        }
+    }
+
+    void publish(uint32_t value) {
+        OSDictionary *brightness = OSDictionary::withCapacity(3);
+        OSDictionary *milliNits = OSDictionary::withCapacity(3);
+        OSDictionary *parameters = OSDictionary::withCapacity(2);
+        OSNumber *min = OSNumber::withNumber(0ULL, 32);
+        OSNumber *max = OSNumber::withNumber(kMaxDbv, 32);
+        OSNumber *current = OSNumber::withNumber(value, 32);
+        OSNumber *minMilli = OSNumber::withNumber(QCOM_DSI_BL_MIN_NITS * 1000ULL, 32);
+        OSNumber *maxMilli = OSNumber::withNumber(QCOM_DSI_BL_MAX_NITS * 1000ULL, 32);
+        OSNumber *currentMilli = OSNumber::withNumber((uint64_t)value * QCOM_DSI_BL_MAX_NITS * 1000ULL / kMaxDbv, 32);
+        if (brightness && milliNits && parameters && min && max && current && minMilli && maxMilli && currentMilli) {
+            brightness->setObject("min", min);
+            brightness->setObject("max", max);
+            brightness->setObject("value", current);
+            milliNits->setObject("min", minMilli);
+            milliNits->setObject("max", maxMilli);
+            milliNits->setObject("value", currentMilli);
+            parameters->setObject("brightness", brightness);
+            parameters->setObject("BrightnessMilliNits", milliNits);
+            setProperty("IODisplayParameters", parameters);
+        }
+        OSSafeReleaseNULL(min);
+        OSSafeReleaseNULL(max);
+        OSSafeReleaseNULL(current);
+        OSSafeReleaseNULL(minMilli);
+        OSSafeReleaseNULL(maxMilli);
+        OSSafeReleaseNULL(currentMilli);
+        OSSafeReleaseNULL(brightness);
+        OSSafeReleaseNULL(milliNits);
+        OSSafeReleaseNULL(parameters);
+    }
+
+    void publishCalibration() {
+        const int32_t table[] = {
+            (int32_t)(QCOM_DSI_BL_MIN_NITS << 16),
+            (int32_t)(QCOM_DSI_BL_MID_NITS << 16),
+            (int32_t)(QCOM_DSI_BL_MAX_NITS << 16),
+        };
+        if (OSData *marketing = OSData::withBytes(table, sizeof(table))) {
+            setProperty("backlight-marketing-table", marketing);
+            marketing->release();
+        }
+        if (OSData *value = OSData::withBytes(&table[2], sizeof(table[2]))) {
+            setProperty("LmaxProduct", value);
+            value->release();
+        }
+        const struct { const char *key; uint32_t nits; } products[] = {
+            {"LminProduct", QCOM_DSI_BL_MIN_NITS},
+            {"LmidProduct", QCOM_DSI_BL_MID_NITS},
+        };
+        for (const auto &p : products) {
+            if (OSNumber *v = OSNumber::withNumber(p.nits, 32)) {
+                setProperty(p.key, v);
+                v->release();
+            }
+        }
+        OSDictionary *cal = OSDictionary::withCapacity(6);
+        if (!cal) return;
+        const struct { const char *key; uint32_t nits; } fields[] = {
+            {"lMinProduct", QCOM_DSI_BL_MIN_NITS}, {"lMidProduct", QCOM_DSI_BL_MID_NITS}, {"lMaxProduct", QCOM_DSI_BL_MAX_NITS},
+            {"lMinPanel", QCOM_DSI_BL_MIN_NITS},   {"lMidPanel", QCOM_DSI_BL_MID_NITS},   {"lMaxPanel", QCOM_DSI_BL_MAX_NITS},
+        };
+        for (const auto &f : fields) {
+            if (OSNumber *num = OSNumber::withNumber((uint64_t)f.nits << 16, 32)) {
+                cal->setObject(f.key, num);
+                num->release();
+            }
+        }
+        setProperty("backlight-calibration-parameters", cal);
+        cal->release();
+    }
+
+public:
+    static inline const OSMetaClass *gAppleClass = nullptr;
+    static inline bool gImpersonating = false;
+    static inline QcomDsiBacklight *volatile gInstance = nullptr;
+
+    bool impersonate() {
+        const OSSymbol *name = OSSymbol::withCString("AppleARMBacklight");
+        gAppleClass = name ? OSMetaClass::getMetaClassWithName(name) : nullptr;
+        OSSafeReleaseNULL(name);
+        if (!gAppleClass) return false;
+        __atomic_store_n(&gImpersonating, true, __ATOMIC_RELEASE);
+        return true;
+    }
+
+    bool startBacklight() {
+        loop = IOWorkLoop::workLoop();
+        fade = IOTimerEventSource::timerEventSource(this, &QcomDsiBacklight::fadeStep);
+        request = IOTimerEventSource::timerEventSource(this, &QcomDsiBacklight::requestFired);
+        retry = IOTimerEventSource::timerEventSource(this, &QcomDsiBacklight::retryFired);
+        sleepPower = IOTimerEventSource::timerEventSource(this, &QcomDsiBacklight::sleepPowerFired);
+        if (!loop || !fade || !request || !retry || !sleepPower ||
+            loop->addEventSource(fade) || loop->addEventSource(request) ||
+            loop->addEventSource(retry) || loop->addEventSource(sleepPower)) {
+            return false;
+        }
+
+        level = to = kMaxDbv / 2u;
+        uint32_t control = 1u;
+        PE_parse_boot_argn("backlight-control", &control, sizeof(control));
+        const bool impersonated = (control == 1u) && impersonate();
+        if (impersonated) {
+            setProperty("NativeSandboxGrantProcess", "backboardd");
+            setProperty("backlight-control", true);
+            const uint8_t force = 1u;
+            if (OSData *data = OSData::withBytes(&force, sizeof(force))) {
+                setProperty("force-brightness-control", data);
+                data->release();
+            }
+        }
+        publishCalibration();
+        publish(level);
+        const uint64_t bootTs = mach_continuous_time();
+        __atomic_store_n(&gDisplayOnTs, bootTs, __ATOMIC_RELEASE);
+        setProperty("displayOnContinuousTimestamp", (unsigned long long)bootTs, 64);
+        __atomic_store_n(&gInstance, this, __ATOMIC_RELEASE);
+        registerService();
+        native_backlight_stats[0] = impersonated ? 4 : 3;
+        return true;
+    }
+
+    void onDisplayPower(bool on) {
+        const bool wasOn = __atomic_exchange_n(&gDisplayPowered, on, __ATOMIC_ACQ_REL);
+        if (on) {
+            if (sleepPower) sleepPower->cancelTimeout();
+            if (&fuxi_touch_display_power) fuxi_touch_display_power(true);
+            if (&fuxi_sensors_display_power) fuxi_sensors_display_power(1);
+            if (&fuxi_gnss_display_power) fuxi_gnss_display_power(true);
+            if (&fuxi_cpufreq_display_power) fuxi_cpufreq_display_power(true);
+            if (&fuxi_gpu_display_power) fuxi_gpu_display_power(true);
+            if (&fuxi_wifi_display_power) fuxi_wifi_display_power(true);
+
+            /* Unconditionally wake panel & re-lock 120 Hz + TE ON on display power ON. */
+            if (!wasOn) {
+                (void)qcom_e6_standby_wake(&gPanel);
+            } else {
+                (void)qcom_e6_lock_120hz(&gPanel);
+            }
+
+            uint32_t restore = __atomic_load_n(&gLastLit, __ATOMIC_ACQUIRE);
+            if (restore < kMinDbv) restore = QCOM_E6_BL_DEFAULT_DBV;
+            if (!wasOn || !__atomic_load_n(&gDisplayOnTs, __ATOMIC_ACQUIRE)) {
+                const uint64_t wakeTs = mach_continuous_time();
+                __atomic_store_n(&gDisplayOnTs, wakeTs, __ATOMIC_RELEASE);
+                setProperty("displayOnContinuousTimestamp", (unsigned long long)wakeTs, 64);
+            }
+            publish(restore);
+            __atomic_store_n(&gForceSend, true, __ATOMIC_RELEASE);
+            __atomic_store_n(&gRequest, (1ull << 63) | ((uint64_t)restore << 16), __ATOMIC_RELEASE);
+            __atomic_store_n(&gReqScheduled, true, __ATOMIC_RELEASE);
+            request->setTimeoutUS(1);
+        } else {
+            if (&fuxi_touch_display_power) fuxi_touch_display_power(false);
+            if (&fuxi_sensors_display_power) fuxi_sensors_display_power(0);
+            if (&fuxi_gnss_display_power) fuxi_gnss_display_power(false);
+            if (sleepPower) sleepPower->setTimeoutMS(1500);
+            const uint32_t fadeMs = wasOn ? 185u : 0u;
+            __atomic_store_n(&gForceSend, true, __ATOMIC_RELEASE);
+            __atomic_store_n(&gRequest, (1ull << 63) | (uint64_t)fadeMs, __ATOMIC_RELEASE);
+            __atomic_store_n(&gReqScheduled, true, __ATOMIC_RELEASE);
+            request->setTimeoutUS(1);
+            if (wasOn) {
+                (void)qcom_e6_standby_sleep(&gPanel, false);
+            }
+        }
+    }
+
+    using IOService::copyProperty;
+    OSObject *copyDisplayTimestamp() const {
+        uint64_t ts = __atomic_load_n(&gDisplayOnTs, __ATOMIC_ACQUIRE);
+        if (!ts) {
+            ts = mach_continuous_time();
+            __atomic_store_n(&gDisplayOnTs, ts, __ATOMIC_RELEASE);
+        }
+        return OSNumber::withNumber((unsigned long long)ts, 64);
+    }
+    OSObject *copyProperty(const char *aKey) const override {
+        if (aKey && !strcmp(aKey, "displayOnContinuousTimestamp")) return copyDisplayTimestamp();
+        return IOService::copyProperty(aKey);
+    }
+    OSObject *copyProperty(const OSSymbol *aKey) const override {
+        if (aKey && !strcmp(aKey->getCStringNoCopy(), "displayOnContinuousTimestamp")) return copyDisplayTimestamp();
+        return IOService::copyProperty(aKey);
+    }
+
+    IOReturn setProperties(OSObject *properties) override {
+        OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
+        if (!dict) return kIOReturnBadArgument;
+
+        if (OSNumber *pwr = OSDynamicCast(OSNumber, dict->getObject("fuxi-display-power"))) {
+            onDisplayPower(pwr->unsigned32BitValue() != 0u);
+            return kIOReturnSuccess;
+        }
+        if (OSNumber *dim = OSDynamicCast(OSNumber, dict->getObject("fuxi-dim-factor"))) {
+            if (!__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE)) return kIOReturnSuccess;
+            uint32_t factor = dim->unsigned32BitValue();
+            if (factor > 65535u) factor = 65535u;
+            uint32_t base = __atomic_load_n(&gLastLit, __ATOMIC_ACQUIRE);
+            if (base < kMinDbv) base = QCOM_E6_BL_DEFAULT_DBV;
+            uint32_t target = factor >= 65535u ? base
+                : (uint32_t)(((uint64_t)base * factor + 32767ull) / 65535ull);
+            if (target < kMinDbv) target = kMinDbv;
+            const uint32_t fadeMs = factor >= 65535u ? 120u : 300u;
+            __atomic_store_n(&gRequest, (1ull << 63) | ((uint64_t)target << 16) | fadeMs, __ATOMIC_RELEASE);
+            if (!__atomic_exchange_n(&gReqScheduled, true, __ATOMIC_ACQ_REL)) request->setTimeoutUS(1);
+            return kIOReturnSuccess;
+        }
+
+        uint32_t goal = 0u;
+        uint64_t milliseconds = 0u;
+        if (OSNumber *slider = OSDynamicCast(OSNumber, dict->getObject("fuxi-slider"))) {
+            __atomic_store_n(&gSliderAuthoritative, true, __ATOMIC_RELEASE);
+            goal = qcom_e6_slider_to_dbv(slider->unsigned32BitValue(), kMaxDbv);
+            if (!__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE)) {
+                onDisplayPower(true);
+            }
+        } else if (__atomic_load_n(&gSliderAuthoritative, __ATOMIC_ACQUIRE)) {
+            return kIOReturnSuccess;
+        } else if (OSNumber *nits = OSDynamicCast(OSNumber, dict->getObject("brightness-nits"))) {
+            goal = qcom_dsi_backlight_dbv_for_nits((int32_t)nits->unsigned32BitValue(), kMaxDbv);
+            if (goal && !__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE)) onDisplayPower(true);
+        } else if (OSNumber *brt = OSDynamicCast(OSNumber, dict->getObject("brightness"))) {
+            OSNumber *fadePeriod = OSDynamicCast(OSNumber, dict->getObject("FadePeriod"));
+            const int32_t requested = (int32_t)brt->unsigned32BitValue();
+            goal = requested < 0 ? 0u : (uint32_t)requested > kMaxDbv ? kMaxDbv : (uint32_t)requested;
+            milliseconds = fadePeriod ? ((uint64_t)fadePeriod->unsigned32BitValue() * 1000ull) >> 16 : 0ull;
+            if (milliseconds > 5000ull) milliseconds = 5000ull;
+        } else {
+            return kIOReturnSuccess;
+        }
+
+        const bool powered = __atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE);
+        if (goal == 0u && powered) {
+            uint32_t keep = __atomic_load_n(&gLastLit, __ATOMIC_ACQUIRE);
+            if (keep < kMinDbv) keep = QCOM_E6_BL_DEFAULT_DBV;
+            publish(keep);
+            return kIOReturnSuccess;
+        }
+
+        native_backlight_stats[1] = native_backlight_stats[1] + 1;
+        if (goal) __atomic_store_n(&gLastLit, goal, __ATOMIC_RELEASE);
+        __atomic_store_n(&gRequest, (1ull << 63) | ((uint64_t)goal << 16) | milliseconds, __ATOMIC_RELEASE);
+        if (!__atomic_exchange_n(&gReqScheduled, true, __ATOMIC_ACQ_REL)) {
+            request->setTimeoutMS(goal == 0u ? 1 : QCOM_DSI_BL_FADE_STEP_MS);
+        }
+        publish(goal ? goal : __atomic_load_n(&gLastLit, __ATOMIC_ACQUIRE));
+        return kIOReturnSuccess;
+    }
+};
+
+#if __has_feature(ptrauth_calls)
+QcomDsiBacklight::MetaClass QcomDsiBacklight::gMetaClass;
+const OSMetaClass *const QcomDsiBacklight::metaClass = &QcomDsiBacklight::gMetaClass;
+const OSMetaClass *const QcomDsiBacklight::superClass = &IOService::gMetaClass;
+QcomDsiBacklight::QcomDsiBacklight(const OSMetaClass *meta) : IOService(meta) {}
+QcomDsiBacklight::~QcomDsiBacklight() {}
+const OSMetaClass *QcomDsiBacklight::getMetaClass() const
+{
+    return __atomic_load_n(&gImpersonating, __ATOMIC_ACQUIRE) && gAppleClass ? gAppleClass : &gMetaClass;
+}
+OSMetaClassConstructorInit(QcomDsiBacklight, IOService, )
+OSDefineDefaultStructors(QcomDsiBacklight, IOService)
+#else
+OSDefineMetaClassAndStructors(QcomDsiBacklight, IOService)
+#endif
+
+extern "C" void qcom_dsi_backlight_display_power(bool on) {
+    __atomic_store_n(&gDisplayPowered, on, __ATOMIC_RELEASE);
+    if (auto *instance = __atomic_load_n(&QcomDsiBacklight::gInstance, __ATOMIC_ACQUIRE)) {
+        instance->onDisplayPower(on);
+    }
+}
+
+extern "C" void qcom_dsi_backlight_start(void) {
+    qcom_dsi_cmd_dma_t *dma = qcom_dsi0_kernel_dma();
+    if (!dma) {
+        failInit(1, -12);
+        return;
+    }
+    native_backlight_stats[0] = 1;
+    const uint32_t ctrl = dma->io.rd32(dma->io.cookie, QCOM_DSI_REG_CTRL);
+    native_backlight_stats[4] = (int32_t)ctrl;
+    if ((ctrl & QCOM_DSI_CTRL_CMD_READY_MASK) != QCOM_DSI_CTRL_CMD_READY_MASK) {
+        failInit(3, (int)ctrl);
+        return;
+    }
+    native_backlight_stats[0] = 2;
+    qcom_e6_panel_init(&gPanel, dma, kMaxDbv);
+    /* Lock Samsung E6 panel to 120 Hz + TE ON immediately at backlight bring-up. */
+    (void)qcom_e6_lock_120hz(&gPanel);
+
+    QcomDsiBacklight *bl = OSTypeAlloc(QcomDsiBacklight);
+    if (!bl || !bl->init() || !bl->attach(IOService::getPlatform()) || !bl->startBacklight()) {
+        if (bl) bl->release();
+        failInit(7, -19);
+        return;
+    }
+    bl->release();
+}
+
+extern "C" void qcom_dsi_backlight_probe(void) {
+    unsigned enabled = 0u;
+    const bool asked = PE_parse_boot_argn("backlight", &enabled, sizeof(enabled));
+    if (!asked || enabled != 1u || native_backlight_stats[0]) return;
+    void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+    if (!handle) {
+        native_backlight_stats[9] = -12;
+        native_backlight_stats[0] = -8;
+        return;
+    }
+    qcom_dsi_backlight_static_init();
+    const OSReturn status = OSMetaClass::postModLoad(handle);
+    if (status) {
+        native_backlight_stats[9] = status;
+        native_backlight_stats[0] = -8;
+        return;
+    }
+    qcom_dsi_backlight_start();
+}
+
+#endif /* KERNEL || XNU_KERNEL_PRIVATE */

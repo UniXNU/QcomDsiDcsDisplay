@@ -1,0 +1,507 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "QcomDpu9CmdVblank.h"
+#include "QcomDpu9FuxiScanout.h"
+#include "QcomDsiBacklight.h"
+#include "QcomDsiCmdDma.h"
+#include "QcomSamsungE6Panel.h"
+
+#define MAX_TX_LOG 64u
+
+typedef struct {
+    uint32_t words[QCOM_DSI_MAX_TPG_WORDS];
+    size_t word_count;
+    uint32_t dma_len;
+    bool low_power;
+} tx_record_t;
+
+typedef struct {
+    uint32_t regs[0x400u / 4u];
+    uint32_t fifo_buf[QCOM_DSI_MAX_TPG_WORDS];
+    size_t fifo_pos;
+    tx_record_t log[MAX_TX_LOG];
+    size_t log_count;
+    uint32_t mdp_busy_polls_remaining;
+    bool inject_post_error;
+    bool inject_timeout;
+    int lock_depth;
+    uint32_t total_delay_us;
+} mock_dsi_t;
+
+static uint32_t mock_dsi_rd32(void *cookie, uint32_t off)
+{
+    mock_dsi_t *m = (mock_dsi_t *)cookie;
+    assert(off < sizeof(m->regs) && (off & 3u) == 0u);
+    if (off == QCOM_DSI_REG_STATUS0 && m->mdp_busy_polls_remaining > 0u) {
+        m->mdp_busy_polls_remaining -= 1u;
+        return m->regs[off / 4u] | QCOM_DSI_STATUS0_MDP_BUSY;
+    }
+    return m->regs[off / 4u];
+}
+
+static void mock_dsi_wr32(void *cookie, uint32_t off, uint32_t val)
+{
+    mock_dsi_t *m = (mock_dsi_t *)cookie;
+    assert(off < sizeof(m->regs) && (off & 3u) == 0u);
+    if (off == QCOM_DSI_REG_INTR_CTRL) {
+        /* W1C clears status bits that are written as 1 while preserving mask bits. */
+        const uint32_t prev = m->regs[off / 4u];
+        const uint32_t cleared_status = (prev & QCOM_DSI_INT_STATUS_BITS) & ~(val & QCOM_DSI_INT_STATUS_BITS);
+        const uint32_t masks = val & ~QCOM_DSI_INT_STATUS_BITS;
+        m->regs[off / 4u] = masks | cleared_status;
+        return;
+    }
+    if (off == QCOM_DSI_REG_TPG_FIFO) {
+        assert(m->fifo_pos < QCOM_DSI_MAX_TPG_WORDS);
+        m->fifo_buf[m->fifo_pos++] = val;
+        return;
+    }
+    if (off == QCOM_DSI_REG_TPG_FIFO_RESET && val == 1u) {
+        m->fifo_pos = 0u;
+    }
+    m->regs[off / 4u] = val;
+
+    if (off == QCOM_DSI_REG_TRIG_DMA && val == 1u) {
+        assert(m->regs[QCOM_DSI_REG_TPG_CTRL / 4u] == QCOM_DSI_TPG_CTRL_CMD_FIFO);
+        if (m->log_count < MAX_TX_LOG) {
+            tx_record_t *rec = &m->log[m->log_count++];
+            memset(rec, 0, sizeof(*rec));
+            rec->dma_len = m->regs[QCOM_DSI_REG_DMA_LEN / 4u];
+            rec->word_count = rec->dma_len / 4u;
+            assert(rec->word_count <= m->fifo_pos);
+            for (size_t i = 0; i < rec->word_count; ++i) {
+                rec->words[i] = m->fifo_buf[i];
+            }
+            rec->low_power = (m->regs[QCOM_DSI_REG_CMD_DMA_CTRL / 4u] & QCOM_DSI_CMD_DMA_LOW_POWER) != 0u;
+        }
+        if (m->inject_post_error) {
+            m->regs[QCOM_DSI_REG_INTR_CTRL / 4u] |= QCOM_DSI_INT_ERROR;
+        } else if (!m->inject_timeout) {
+            m->regs[QCOM_DSI_REG_INTR_CTRL / 4u] |= QCOM_DSI_INT_CMD_DMA_DONE;
+        }
+    }
+}
+
+static void mock_dsi_delay_us(void *cookie, uint32_t us)
+{
+    mock_dsi_t *m = (mock_dsi_t *)cookie;
+    m->total_delay_us += us;
+}
+
+static void mock_dsi_barrier(void *cookie)
+{
+    (void)cookie;
+}
+
+static void mock_dsi_lock(void *cookie)
+{
+    mock_dsi_t *m = (mock_dsi_t *)cookie;
+    assert(m->lock_depth == 0);
+    m->lock_depth += 1;
+}
+
+static void mock_dsi_unlock(void *cookie)
+{
+    mock_dsi_t *m = (mock_dsi_t *)cookie;
+    assert(m->lock_depth == 1);
+    m->lock_depth -= 1;
+}
+
+static void init_mock_dsi(mock_dsi_t *m, qcom_dsi_cmd_dma_t *dma)
+{
+    memset(m, 0, sizeof(*m));
+    m->regs[QCOM_DSI_REG_HW_VERSION / 4u] = 0x20070000u;
+    m->regs[QCOM_DSI_REG_CTRL / 4u] = 0x000001f5u; /* ENABLE | CMD_MODE_EN */
+    m->regs[QCOM_DSI_REG_STATUS0 / 4u] = 0u;
+    m->regs[QCOM_DSI_REG_CMD_DMA_CTRL / 4u] = 0x14000000u;
+    m->regs[QCOM_DSI_REG_DMA_SCHEDULE_CTRL / 4u] = 0x00000002u;
+    m->regs[QCOM_DSI_REG_DMA_LEN / 4u] = 0x00000000u;
+    m->regs[QCOM_DSI_REG_INTR_CTRL / 4u] = 0x02220202u;
+
+    qcom_dsi_io_ops_t ops = {
+        m,
+        mock_dsi_rd32,
+        mock_dsi_wr32,
+        mock_dsi_delay_us,
+        mock_dsi_barrier,
+        mock_dsi_lock,
+        mock_dsi_unlock,
+    };
+    qcom_dsi_cmd_dma_init(dma, &ops);
+}
+
+static void test_page_alignment(void)
+{
+    uint64_t base = 0u, span = 0u, off = 0u;
+
+    /* 16 KiB CPU page alignment on sub-page MDP physical base 0x0ae01000. */
+    assert(qcom_dsi_page_align(QCOM_DPU9_MDP_PHYS_BASE, QCOM_DPU9_MDP_MMIO_SIZE,
+                               16384u, &base, &span, &off));
+    assert(base == UINT64_C(0x0ae00000));
+    assert(off == UINT64_C(0x1000));
+    assert(span == UINT64_C(0x90000));
+    assert((base & 16383u) == 0u);
+    assert((span & 16383u) == 0u);
+    assert(base + off == QCOM_DPU9_MDP_PHYS_BASE);
+
+    /* 16 KiB CPU page alignment on DSI0 0x0ae94000. */
+    assert(qcom_dsi_page_align(QCOM_DSI0_PHYS_BASE, QCOM_DSI0_MMIO_SIZE,
+                               16384u, &base, &span, &off));
+    assert(base == UINT64_C(0x0ae94000));
+    assert(off == 0u);
+    assert(span == 16384u);
+
+    /* 4 KiB CPU page alignment on MDP 0x0ae01000. */
+    assert(qcom_dsi_page_align(QCOM_DPU9_MDP_PHYS_BASE, QCOM_DPU9_MDP_MMIO_SIZE,
+                               4096u, &base, &span, &off));
+    assert(base == QCOM_DPU9_MDP_PHYS_BASE);
+    assert(off == 0u);
+    assert(span == QCOM_DPU9_MDP_MMIO_SIZE);
+
+    /* Invalid non-power-of-two page size rejected. */
+    assert(!qcom_dsi_page_align(QCOM_DSI0_PHYS_BASE, 0x1000u, 12000u, &base, &span, &off));
+}
+
+static void test_samsung_e6_120hz_sequence(void)
+{
+    mock_dsi_t m;
+    qcom_dsi_cmd_dma_t dma;
+    qcom_samsung_e6_panel_t panel;
+
+    init_mock_dsi(&m, &dma);
+    m.mdp_busy_polls_remaining = 3u; /* Exercise CMD-mode MDP busy serialization wait. */
+    qcom_e6_panel_init(&panel, &dma, QCOM_E6_BL_NORMAL_MAX_DBV);
+
+    /* Verify exact raw table first. */
+    size_t sw_count = 0u;
+    const qcom_dsi_dcs_cmd_t *sw = qcom_e6_120hz_switch_cmds(&sw_count);
+    assert(sw != NULL && sw_count == 8u);
+    assert(sw[0].dt == 0x39u && sw[0].payload_len == 3u &&
+           sw[0].payload[0] == 0xF0u && sw[0].payload[1] == 0x5Au && sw[0].payload[2] == 0x5Au);
+    assert(sw[1].dt == 0x15u && sw[1].payload_len == 2u &&
+           sw[1].payload[0] == 0x60u && sw[1].payload[1] == 0x00u); /* 120 Hz; NEVER 60 08 */
+    assert(sw[2].dt == 0x39u && sw[2].payload_len == 4u &&
+           sw[2].payload[0] == 0xB0u && sw[2].payload[1] == 0x00u &&
+           sw[2].payload[2] == 0x30u && sw[2].payload[3] == 0xBDu);
+    assert(sw[3].dt == 0x15u && sw[3].payload_len == 2u &&
+           sw[3].payload[0] == 0xBDu && sw[3].payload[1] == 0x04u);
+    assert(sw[4].dt == 0x39u && sw[4].payload_len == 4u &&
+           sw[4].payload[0] == 0xB0u && sw[4].payload[1] == 0x00u &&
+           sw[4].payload[2] == 0x16u && sw[4].payload[3] == 0xF2u);
+    assert(sw[5].dt == 0x39u && sw[5].payload_len == 3u &&
+           sw[5].payload[0] == 0xF2u && sw[5].payload[1] == 0x01u && sw[5].payload[2] == 0x70u);
+    assert(sw[6].dt == 0x15u && sw[6].payload_len == 2u &&
+           sw[6].payload[0] == 0xF7u && sw[6].payload[1] == 0x0Fu);
+    assert(sw[7].dt == 0x39u && sw[7].payload_len == 3u &&
+           sw[7].payload[0] == 0xF0u && sw[7].payload[1] == 0xA5u && sw[7].payload[2] == 0xA5u);
+
+    /* Transmit full 120 Hz lock + TE ON over mock DSI0 DMA. */
+    assert(qcom_e6_lock_120hz(&panel) == QCOM_DSI_OK);
+    assert(panel.locked_120hz);
+    assert(panel.lock_120hz_count == 1u);
+    assert(m.lock_depth == 0);
+    assert(m.log_count == 9u);
+
+    /* Expected exact MSM DSI DMA framed words for all 9 HS-mode packets. */
+    const struct {
+        size_t words;
+        uint32_t w0;
+        uint32_t w1;
+    } expected[9] = {
+        {2u, 0xc0390003u, 0xff5a5af0u}, /* 1. 39: F0 5A 5A */
+        {1u, 0x80150060u, 0x00000000u}, /* 2. 15: 60 00 (120 Hz!) */
+        {2u, 0xc0390004u, 0xbd3000b0u}, /* 3. 39: B0 00 30 BD */
+        {1u, 0x801504bdu, 0x00000000u}, /* 4. 15: BD 04 */
+        {2u, 0xc0390004u, 0xf21600b0u}, /* 5. 39: B0 00 16 F2 */
+        {2u, 0xc0390003u, 0xff7001f2u}, /* 6. 39: F2 01 70 */
+        {1u, 0x80150ff7u, 0x00000000u}, /* 7. 15: F7 0F */
+        {2u, 0xc0390003u, 0xffa5a5f0u}, /* 8. 39: F0 A5 A5 */
+        {1u, 0x80150035u, 0x00000000u}, /* 9. 15: 35 00 (TE ON) */
+    };
+
+    for (size_t i = 0; i < 9u; ++i) {
+        assert(!m.log[i].low_power); /* HS mode strictly required for 120 Hz switch. */
+        assert(m.log[i].word_count == expected[i].words);
+        assert(m.log[i].dma_len == expected[i].words * 4u);
+        assert(m.log[i].words[0] == expected[i].w0);
+        if (expected[i].words == 2u) {
+            assert(m.log[i].words[1] == expected[i].w1);
+        }
+        /* Assert 60 08 (60 Hz) never appears. */
+        assert(m.log[i].words[0] != 0x80150860u);
+    }
+
+    /* Verify DSI DMA/TPG registers were restored after TX. */
+    assert(m.regs[QCOM_DSI_REG_TPG_CTRL / 4u] == 0u);
+    assert(m.regs[QCOM_DSI_REG_CMD_DMA_CTRL / 4u] == 0x14000000u);
+    assert(m.regs[QCOM_DSI_REG_DMA_SCHEDULE_CTRL / 4u] == 0x00000002u);
+    assert(m.regs[QCOM_DSI_REG_DMA_LEN / 4u] == 0u);
+}
+
+static void test_standby_sleep_and_wake_restores_120hz(void)
+{
+    mock_dsi_t m;
+    qcom_dsi_cmd_dma_t dma;
+    qcom_samsung_e6_panel_t panel;
+
+    init_mock_dsi(&m, &dma);
+    qcom_e6_panel_init(&panel, &dma, QCOM_E6_BL_NORMAL_MAX_DBV);
+    assert(qcom_e6_set_dbv(&panel, 0x555u) == QCOM_DSI_OK);
+    m.log_count = 0u;
+
+    /* Sleep with Display Off (28) + Sleep In (10) in LP mode. */
+    assert(qcom_e6_standby_sleep(&panel, true) == QCOM_DSI_OK);
+    assert(!panel.awake && panel.deep_slept && !panel.locked_120hz);
+    assert(m.log_count == 2u);
+    assert(m.log[0].low_power && m.log[0].words[0] == 0x80050028u);
+    assert(m.log[1].low_power && m.log[1].words[0] == 0x80050010u);
+
+    /* Wake must send LP 11 -> LP 29 -> 9 HS 120 Hz + TE commands -> HS 51 05 55 restore. */
+    m.log_count = 0u;
+    assert(qcom_e6_standby_wake(&panel) == QCOM_DSI_OK);
+    assert(panel.awake && !panel.deep_slept && panel.locked_120hz);
+    assert(panel.lock_120hz_count == 1u);
+    assert(panel.wake_count == 1u);
+    assert(m.log_count == 12u);
+    assert(m.log[0].low_power && m.log[0].words[0] == 0x80050011u);
+    assert(m.log[1].low_power && m.log[1].words[0] == 0x80050029u);
+    assert(!m.log[2].low_power && m.log[2].words[0] == 0xc0390003u && m.log[2].words[1] == 0xff5a5af0u);
+    assert(!m.log[3].low_power && m.log[3].words[0] == 0x80150060u); /* 120 Hz restored! */
+    assert(!m.log[10].low_power && m.log[10].words[0] == 0x80150035u); /* TE ON restored! */
+    assert(!m.log[11].low_power && m.log[11].words[0] == 0xc0390003u && m.log[11].words[1] == 0xff550551u);
+}
+
+static void test_backlight_curve_and_dcs51(void)
+{
+    /* Monotonicity across [0..1000] for normal (0x7ff), extended (0xbff), and HBM (0xfff). */
+    const uint32_t ceilings[3] = {
+        QCOM_E6_BL_NORMAL_MAX_DBV,
+        QCOM_E6_BL_EXTENDED_MAX_DBV,
+        QCOM_E6_BL_HBM_MAX_DBV,
+    };
+    for (size_t c = 0; c < 3u; ++c) {
+        const uint32_t max_dbv = ceilings[c];
+        assert(qcom_e6_brightness_to_dbv(0u, max_dbv) == 0u);
+        uint32_t prev = qcom_e6_brightness_to_dbv(1u, max_dbv);
+        assert(prev >= QCOM_E6_BL_MIN_DBV);
+        for (uint32_t n = 2u; n <= 1000u; ++n) {
+            const uint32_t cur = qcom_e6_brightness_to_dbv(n, max_dbv);
+            assert(cur >= prev);
+            assert(cur <= max_dbv);
+            prev = cur;
+        }
+        assert(prev == max_dbv);
+        assert(qcom_e6_brightness_to_dbv(500u, max_dbv) < max_dbv / 2u); /* Perceptual gamma bend */
+    }
+
+    /* Monotonicity of 16-bit slider curve [0..65535]. */
+    uint32_t sprev = qcom_e6_slider_to_dbv(0u, QCOM_E6_BL_EXTENDED_MAX_DBV);
+    assert(sprev == QCOM_E6_BL_MIN_DBV);
+    for (uint32_t s = 1u; s <= 65535u; s += 257u) {
+        const uint32_t scur = qcom_e6_slider_to_dbv(s, QCOM_E6_BL_EXTENDED_MAX_DBV);
+        assert(scur >= sprev && scur <= QCOM_E6_BL_EXTENDED_MAX_DBV);
+        sprev = scur;
+    }
+    assert(qcom_e6_slider_to_dbv(65535u, QCOM_E6_BL_EXTENDED_MAX_DBV) == QCOM_E6_BL_EXTENDED_MAX_DBV);
+
+    /* Nits Q16.16 mapping helper monotonicity. */
+    assert(qcom_dsi_backlight_dbv_for_nits(0, QCOM_E6_BL_NORMAL_MAX_DBV) == 0u);
+    assert(qcom_dsi_backlight_dbv_for_nits(2 << 16, QCOM_E6_BL_NORMAL_MAX_DBV) == QCOM_E6_BL_MIN_DBV);
+    assert(qcom_dsi_backlight_dbv_for_nits(500 << 16, QCOM_E6_BL_NORMAL_MAX_DBV) == QCOM_E6_BL_NORMAL_MAX_DBV);
+
+    /* Exact DCS 0x51 framing for 0x004, 0x43e, 0x7ff, 0xfff. */
+    mock_dsi_t m;
+    qcom_dsi_cmd_dma_t dma;
+    qcom_samsung_e6_panel_t panel;
+    init_mock_dsi(&m, &dma);
+    qcom_e6_panel_init(&panel, &dma, QCOM_E6_BL_HBM_MAX_DBV);
+
+    assert(qcom_e6_set_dbv(&panel, 0x004u) == QCOM_DSI_OK);
+    assert(qcom_e6_set_dbv(&panel, 0x43eu) == QCOM_DSI_OK);
+    assert(qcom_e6_set_dbv(&panel, 0x7ffu) == QCOM_DSI_OK);
+    assert(qcom_e6_set_dbv(&panel, 0xfffu) == QCOM_DSI_OK);
+    /* Awake request for 0 clamps to bl_min=4 instead of blacking out awake display. */
+    assert(qcom_e6_set_dbv(&panel, 0x000u) == QCOM_DSI_OK);
+    assert(m.log_count == 5u);
+    assert(m.log[0].words[0] == 0xc0390003u && m.log[0].words[1] == 0xff040051u);
+    assert(m.log[1].words[0] == 0xc0390003u && m.log[1].words[1] == 0xff3e0451u);
+    assert(m.log[2].words[0] == 0xc0390003u && m.log[2].words[1] == 0xffff0751u);
+    assert(m.log[3].words[0] == 0xc0390003u && m.log[3].words[1] == 0xffff0f51u);
+    assert(m.log[4].words[0] == 0xc0390003u && m.log[4].words[1] == 0xff040051u);
+
+    /* While asleep, DBV 0x000 is allowed (true OLED off). */
+    panel.awake = false;
+    assert(qcom_e6_set_dbv(&panel, 0x000u) == QCOM_DSI_OK);
+    assert(m.log[5].words[0] == 0xc0390003u && m.log[5].words[1] == 0xff000051u);
+}
+
+typedef struct {
+    uint32_t mdss_intr;
+    uint32_t mdp_regs[0x40000u / 4u];
+    uint64_t clock_abs;
+    uint32_t cb_calls;
+} mock_dpu_vb_t;
+
+static uint32_t mock_vb_rd_mdss(void *c, uint32_t off)
+{
+    const mock_dpu_vb_t *m = (const mock_dpu_vb_t *)c;
+    return (off == QCOM_DPU9_MDSS_HW_INTR_STATUS) ? m->mdss_intr : 0u;
+}
+
+static uint32_t mock_vb_rd_mdp(void *c, uint32_t off)
+{
+    const mock_dpu_vb_t *m = (const mock_dpu_vb_t *)c;
+    assert(off < sizeof(m->mdp_regs) && (off & 3u) == 0u);
+    return m->mdp_regs[off / 4u];
+}
+
+static void mock_vb_wr_mdp(void *c, uint32_t off, uint32_t val)
+{
+    mock_dpu_vb_t *m = (mock_dpu_vb_t *)c;
+    assert(off < sizeof(m->mdp_regs) && (off & 3u) == 0u);
+    if (off == QCOM_DPU9_INTF1_TEAR_INTR_CLR) {
+        m->mdp_regs[QCOM_DPU9_INTF1_TEAR_INTR_STAT / 4u] &= ~val;
+    }
+    m->mdp_regs[off / 4u] = val;
+}
+
+static uint64_t mock_vb_now(void *c)
+{
+    return ((mock_dpu_vb_t *)c)->clock_abs;
+}
+
+static void mock_vb_cb(void *ctx)
+{
+    ((mock_dpu_vb_t *)ctx)->cb_calls += 1u;
+}
+
+static void test_dpu9_120hz_te_vblank(void)
+{
+    qcom_dpu9_cmd_te_config_t te;
+    assert(qcom_dpu9_cmd_te_compute_120hz(QCOM_E6_PANEL_HEIGHT, QCOM_E6_VTOTAL,
+                                          QCOM_DPU9_VSYNC_CLK_HZ, QCOM_E6_TE_PIN_SELECT, &te));
+    assert(te.refresh_hz == 120u);
+    assert(te.frame_period_ns == 8333333u);
+    assert(te.vsync_sel == 1u);
+    assert(te.vsync_count == 59u); /* 19,200,000 / (2684 * 120) = 59 (NEVER 119 = 60 Hz!) */
+    assert(te.sync_config_vsync == (QCOM_DPU9_TE_VSYNC_IN_EN | QCOM_DPU9_TE_VSYNC_COUNTER_EN | 59u));
+    assert(te.sync_config_height == 5368u);
+    assert(te.vsync_init_val == 2400u);
+    assert(te.start_pos == 2400u);
+    assert(te.rd_ptr_irq == 2401u);
+    assert(te.sync_thresh == 0x00040004u);
+    assert(te.sync_wrcount == 2405u);
+
+    static mock_dpu_vb_t m;
+    memset(&m, 0, sizeof(m));
+    qcom_dpu9_cmd_vblank_t vb;
+    qcom_dpu9_vblank_io_t io = {&m, mock_vb_rd_mdss, mock_vb_rd_mdp, mock_vb_wr_mdp, mock_vb_now, mock_dsi_barrier};
+    qcom_dpu9_cmd_vblank_init(&vb, &io);
+
+    assert(qcom_dpu9_cmd_te_program_120hz(&vb, QCOM_E6_PANEL_HEIGHT, QCOM_E6_VTOTAL, QCOM_E6_TE_PIN_SELECT));
+    assert(m.mdp_regs[(QCOM_DPU9_INTF1_BASE + QCOM_DPU9_INTF_TEAR_VSYNC_SEL) / 4u] == 1u);
+    assert(m.mdp_regs[(QCOM_DPU9_INTF1_BASE + QCOM_DPU9_INTF_TEAR_SYNC_CFG) / 4u] == te.sync_config_vsync);
+    assert(m.mdp_regs[(QCOM_DPU9_INTF1_BASE + QCOM_DPU9_INTF_TEAR_VSYNC_INIT) / 4u] == 2400u);
+    assert(m.mdp_regs[(QCOM_DPU9_INTF1_BASE + QCOM_DPU9_INTF_TEAR_CHECK_EN) / 4u] == 1u);
+
+    assert(qcom_dpu9_cmd_vblank_register(&vb, mock_vb_cb, &m) == 0);
+    qcom_dpu9_cmd_vblank_arm(&vb, true);
+    assert((m.mdp_regs[QCOM_DPU9_INTF1_TEAR_INTR_EN / 4u] & QCOM_DPU9_TEAR_IRQ_RD_PTR) != 0u);
+
+    /* Simulate two 120 Hz TE VBlank interrupts (200,000 ticks @ 24 MHz = 8.333333 ms apart). */
+    m.mdss_intr = QCOM_DPU9_MDSS_INTR_MDP;
+    m.mdp_regs[QCOM_DPU9_INTF1_TEAR_INTR_STAT / 4u] = QCOM_DPU9_TEAR_IRQ_RD_PTR;
+    m.clock_abs = 2000000ull;
+    qcom_dpu9_cmd_vblank_isr(&vb);
+    assert(m.cb_calls == 1u);
+    assert(vb.irq_count == 1u);
+    assert(qcom_dpu9_cmd_vblank_last_abs(&vb) == 2000000ull);
+    assert((m.mdp_regs[QCOM_DPU9_INTF1_TEAR_INTR_STAT / 4u] & QCOM_DPU9_TEAR_IRQ_RD_PTR) == 0u);
+
+    m.mdp_regs[QCOM_DPU9_INTF1_TEAR_INTR_STAT / 4u] = QCOM_DPU9_TEAR_IRQ_RD_PTR;
+    m.clock_abs = 2200000ull;
+    qcom_dpu9_cmd_vblank_isr(&vb);
+    assert(m.cb_calls == 2u);
+    assert(qcom_dpu9_cmd_vblank_last_abs(&vb) == 2200000ull);
+
+    /* Suspend masks IRQ; resume re-enables because armed == 1. */
+    qcom_dpu9_cmd_vblank_suspend(&vb);
+    assert((m.mdp_regs[QCOM_DPU9_INTF1_TEAR_INTR_EN / 4u] & QCOM_DPU9_TEAR_IRQ_RD_PTR) == 0u);
+    qcom_dpu9_cmd_vblank_resume(&vb);
+    assert((m.mdp_regs[QCOM_DPU9_INTF1_TEAR_INTR_EN / 4u] & QCOM_DPU9_TEAR_IRQ_RD_PTR) != 0u);
+}
+
+static void test_ubwc4_and_qseed4_packing(void)
+{
+    /* SM8550 UBWC 4.0/4.2 global MDSS_UBWC_STATIC (swizzle=6, bank_spread=1, hbb=16, macrotile=1). */
+    const uint32_t ubwc_static = qcom_dpu9_encode_mdss_ubwc_static(6u, 16u, true, true);
+    assert(ubwc_static == 0x0000103eu);
+    assert(qcom_dpu9_encode_mdss_ubwc_static(6u, 15u, true, true) == 0x0000102eu);
+    assert(qcom_dpu9_ubwc_ctrl2_tag(QCOM_DPU9_UBWC_VERSION_4_2) == 2u);
+    assert(qcom_dpu9_encode_sspp_fetch_config(16u) == 0x000c0087u);
+    assert(qcom_dpu9_encode_sspp_fetch_config(15u) == 0x00080087u);
+
+    /* VIG0 QSEED4 v3.2 downscale plan: V57AP 1206x2622 -> Samsung E6 1080x2400. */
+    qcom_dpu9_qseed4_plan_t plan;
+    assert(qcom_dpu9_plan_vig0_qseed4(1206u, 2622u, 1080u, 2400u, 0x237ffu, &plan));
+    assert(plan.enabled);
+    assert(plan.phase_step_x == 0x0023bbbbu);
+    assert(plan.phase_step_y == 0x0022f5c2u);
+    assert(plan.preload == 0x02040204u);
+    assert((plan.qseed_op_mode & 1u) != 0u);          /* QSEED4_EN */
+    assert(((plan.qseed_op_mode >> 16) & 3u) == 3u);  /* DPU_SCALE_BIL */
+    assert((plan.qseed_op_mode & (1u << 14)) != 0u);  /* 8-bit non-DX */
+
+    /* 1:1 native 1080x2400 disables QSEED4 cleanly. */
+    assert(qcom_dpu9_plan_vig0_qseed4(1080u, 2400u, 1080u, 2400u, 0x237ffu, &plan));
+    assert(!plan.enabled);
+    assert(plan.qseed_op_mode == 0u);
+
+    /* > 4x scale factor rejected. */
+    assert(!qcom_dpu9_plan_vig0_qseed4(5000u, 2400u, 1080u, 2400u, 0x237ffu, &plan));
+}
+
+static void test_dsi_error_recovery_restores_regs(void)
+{
+    mock_dsi_t m;
+    qcom_dsi_cmd_dma_t dma;
+    init_mock_dsi(&m, &dma);
+
+    /* Timeout path restores TPG and DMA registers cleanly. */
+    m.inject_timeout = true;
+    dma.timeout_us = 100u;
+    const uint8_t te_on[2] = {0x35u, 0x00u};
+    assert(qcom_dsi_cmd_dma_tx_dcs(&dma, QCOM_MIPI_DSI_DCS_SHORT_WRITE_PARAM,
+                                   te_on, sizeof(te_on), QCOM_DSI_TX_HS) == QCOM_DSI_ERR_TIMEOUT);
+    assert(m.regs[QCOM_DSI_REG_TPG_CTRL / 4u] == 0u);
+    assert(m.regs[QCOM_DSI_REG_CMD_DMA_CTRL / 4u] == 0x14000000u);
+    assert(m.regs[QCOM_DSI_REG_DMA_SCHEDULE_CTRL / 4u] == 0x00000002u);
+    assert(m.lock_depth == 0);
+
+    /* Post-error path restores TPG and DMA registers cleanly. */
+    m.inject_timeout = false;
+    m.inject_post_error = true;
+    assert(qcom_dsi_cmd_dma_tx_dcs(&dma, QCOM_MIPI_DSI_DCS_SHORT_WRITE_PARAM,
+                                   te_on, sizeof(te_on), QCOM_DSI_TX_HS) == QCOM_DSI_ERR_LINK_POST_ERR);
+    assert(m.regs[QCOM_DSI_REG_TPG_CTRL / 4u] == 0u);
+    assert(m.regs[QCOM_DSI_REG_CMD_DMA_CTRL / 4u] == 0x14000000u);
+    assert(m.lock_depth == 0);
+}
+
+int main(void)
+{
+    test_page_alignment();
+    test_samsung_e6_120hz_sequence();
+    test_standby_sleep_and_wake_restores_120hz();
+    test_backlight_curve_and_dcs51();
+    test_dpu9_120hz_te_vblank();
+    test_ubwc4_and_qseed4_packing();
+    test_dsi_error_recovery_restores_regs();
+    printf("PASS: test_dsi_dcs_120hz (all 7 test suites passed)\n");
+    return 0;
+}
