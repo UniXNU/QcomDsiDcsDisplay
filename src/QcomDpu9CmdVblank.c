@@ -12,8 +12,14 @@
 #include <mach/vm_param.h>
 #include <pexpert/pexpert.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 extern int armcpu_spi_attach(uint32_t intid, bool edge, void (*fn)(void *), void *ctx,
                              uint32_t *outCpu, uint64_t *outAffinity) __attribute__((weak_import));
+#ifdef __cplusplus
+}
+#endif
 #endif
 
 static inline uint32_t vb_rd_mdss(const qcom_dpu9_cmd_vblank_t *vb, uint32_t off)
