@@ -40,6 +40,13 @@ typedef struct {
     uint32_t kickoff_polls_remaining;
     uint32_t kickoff_to_mdp_busy_polls;
     bool check_idle_on_tx;
+    /* Periodic CMD-mode INTF_1_TEAR_AUTOREFRESH timing model (0 = disabled). */
+    uint32_t periodic_period_us;
+    uint32_t periodic_busy_us;
+    uint64_t sim_clock_us;
+    uint32_t sleep_overhead_us;
+    uint32_t trig_count;
+    uint32_t keep_mdp_busy_after_trig;
 } mock_dsi_t;
 
 static uint32_t mock_dsi_rd32(void *cookie, uint32_t off)
@@ -49,6 +56,13 @@ static uint32_t mock_dsi_rd32(void *cookie, uint32_t off)
     if (off == QCOM_DSI_REG_STATUS0) {
         if (m->keep_mdp_busy) {
             return m->regs[off / 4u] | QCOM_DSI_STATUS0_MDP_BUSY;
+        }
+        if (m->periodic_period_us > 0u) {
+            const uint32_t phase = (uint32_t)(m->sim_clock_us % m->periodic_period_us);
+            if (phase < m->periodic_busy_us) {
+                return m->regs[off / 4u] | QCOM_DSI_STATUS0_MDP_BUSY;
+            }
+            return m->regs[off / 4u] & ~QCOM_DSI_STATUS0_MDP_BUSY;
         }
         if (m->mdp_busy_polls_remaining > 0u) {
             m->mdp_busy_polls_remaining -= 1u;
@@ -140,6 +154,14 @@ static void mock_dsi_wr32(void *cookie, uint32_t off, uint32_t val)
         if (m->assert_mdp_busy_on_trig) {
             m->keep_mdp_busy = true;
         }
+        m->trig_count += 1u;
+        if (m->keep_mdp_busy_after_trig > 0u && m->trig_count >= m->keep_mdp_busy_after_trig) {
+            m->keep_mdp_busy = true;
+        }
+        if (m->periodic_period_us > 0u) {
+            /* Model realistic ~25 us HS packet wire transmission time inside the idle valley. */
+            m->sim_clock_us += 25u;
+        }
         if (m->inject_post_error) {
             m->regs[QCOM_DSI_REG_INTR_CTRL / 4u] |= QCOM_DSI_INT_ERROR;
         } else if (!m->inject_timeout) {
@@ -152,8 +174,10 @@ static void mock_dsi_delay_us(void *cookie, uint32_t us)
 {
     mock_dsi_t *m = (mock_dsi_t *)cookie;
     m->total_delay_us += us;
+    m->sim_clock_us += us;
     if (us >= 1000u) {
         m->sleep_step_calls += 1u;
+        m->sim_clock_us += m->sleep_overhead_us;
     }
 }
 
@@ -794,6 +818,142 @@ static void test_dpu9_kickoff_serialization_hook(void)
     assert(m.lock_depth == 0);
 }
 
+static void test_periodic_120hz_autorefresh_mdp_valley_zero_failures(void)
+{
+    mock_dsi_t m;
+    qcom_dsi_cmd_dma_t dma;
+    qcom_samsung_e6_panel_t panel;
+    init_mock_dsi(&m, &dma);
+    qcom_e6_panel_init(&panel, &dma, QCOM_E6_BL_EXTENDED_MAX_DBV);
+
+    /* Model real Xiaomi 13 120 Hz INTF_1_TEAR_AUTOREFRESH (8333 us period, 8000 us busy,
+     * narrow 333 us MDP_BUSY == 0 valley, realistic 500 us IOSleep(1) timer coalescing).
+     * Sweep 90 starting phases across the full frame (matching fx_t18's 90 DCS 0x51 sends):
+     * every single TX MUST catch the leading edge of the idle valley with zero failures! */
+    m.periodic_period_us = 8333u;
+    m.periodic_busy_us = 8000u;
+    m.sleep_overhead_us = 500u;
+
+    for (uint32_t i = 0u; i < 90u; ++i) {
+        m.sim_clock_us = (uint64_t)i * 93u; /* spans all phases [0..8332] */
+        const uint32_t dbv = QCOM_E6_BL_MIN_DBV + i * 16u;
+        assert(qcom_e6_set_dbv(&panel, dbv) == QCOM_DSI_OK);
+    }
+    assert(dma.stats.tx_ok == 90u);
+    assert(dma.stats.tx_fail == 0u);
+    assert(dma.stats.deferred_resets == 0u);
+    assert(m.sleep_step_calls == 0u);
+    assert(dma.stats.max_mdp_wait_us > 7000u && dma.stats.max_mdp_wait_us <= 8100u);
+    assert((dma.stats.last_status0 & QCOM_DSI_STATUS0_MDP_BUSY) == 0u);
+
+    /* Even with an extreme 100 us idle valley (8233 us busy / 8333 us period), 25 us fine
+     * polling catches the valley 100% of the time, including full standby sleep + wake! */
+    m.periodic_busy_us = 8233u;
+    m.sim_clock_us = 100u;
+    assert(qcom_e6_standby_sleep(&panel, false) == QCOM_DSI_OK);
+    assert(!panel.awake);
+    m.sim_clock_us = 150u;
+    assert(qcom_e6_standby_wake(&panel) == QCOM_DSI_OK);
+    assert(panel.awake && panel.locked_120hz);
+    assert(dma.stats.tx_fail == 0u);
+    assert(m.lock_depth == 0);
+}
+
+static void test_periodic_60hz_frame_burst_sleeps_and_succeeds(void)
+{
+    mock_dsi_t m;
+    qcom_dsi_cmd_dma_t dma;
+    init_mock_dsi(&m, &dma);
+
+    /* Simulate a 60 Hz frame burst (12000 us busy out of 16667 us): exceeds 9500 us fine-poll
+     * window, transitions cleanly to 1 ms sleep steps, and succeeds within 20000 us budget. */
+    m.periodic_period_us = 16667u;
+    m.periodic_busy_us = 12000u;
+    m.sleep_overhead_us = 500u;
+    m.sim_clock_us = 0u;
+
+    const uint8_t dcs51[3] = {0x51u, 0x04u, 0x3eu};
+    assert(qcom_dsi_cmd_dma_tx_dcs(&dma, QCOM_MIPI_DSI_DCS_LONG_WRITE,
+                                   dcs51, sizeof(dcs51), QCOM_DSI_TX_HS) == QCOM_DSI_OK);
+    assert(m.sleep_step_calls >= 2u);
+    assert(dma.stats.tx_ok == 1u && dma.stats.tx_fail == 0u);
+    assert(dma.stats.max_mdp_wait_us >= 10500u && dma.stats.max_mdp_wait_us <= 14000u);
+    assert(m.lock_depth == 0);
+}
+
+static void test_partial_wake_failure_and_retry_recovery(void)
+{
+    mock_dsi_t m;
+    qcom_dsi_cmd_dma_t dma;
+    qcom_samsung_e6_panel_t panel;
+    init_mock_dsi(&m, &dma);
+    qcom_e6_panel_init(&panel, &dma, QCOM_E6_BL_EXTENDED_MAX_DBV);
+    assert(qcom_e6_set_dimming(&panel, true) == QCOM_DSI_OK);
+    assert(qcom_e6_set_dbv(&panel, 1623u) == QCOM_DSI_OK);
+
+    /* 1. Enter standby sleep, then inject MDP_BUSY stuck on first wake attempt -> returns -8
+     *    and leaves panel.awake == false so caller MUST retry rather than ignoring error. */
+    assert(qcom_e6_standby_sleep(&panel, false) == QCOM_DSI_OK);
+    assert(!panel.awake && !panel.locked_120hz);
+
+    m.keep_mdp_busy = true;
+    assert(qcom_e6_standby_wake(&panel) == QCOM_DSI_ERR_MDP_BUSY);
+    assert(!panel.awake && !panel.locked_120hz);
+    assert((dma.stats.last_status0 & QCOM_DSI_STATUS0_MDP_BUSY) != 0u);
+    assert(dma.stats.max_mdp_wait_us == QCOM_DSI_MDP_QUIESCE_US);
+
+    /* Clearing MDP_BUSY lets retry succeed cleanly (DCS 0x29 + 120 Hz + TE + dimming + DBV). */
+    m.keep_mdp_busy = false;
+    m.log_count = 0u;
+    assert(qcom_e6_standby_wake(&panel) == QCOM_DSI_OK);
+    assert(panel.awake && panel.locked_120hz);
+    assert(m.log_count == 12u);
+    assert(m.log[0].words[0] == 0x80050029u);
+    assert(m.log[9].words[0] == 0x80150035u);
+    assert(m.log[11].words[0] == 0xc0390003u && m.log[11].words[1] == 0xff570651u); /* 1623 = 0x0657 */
+
+    /* 2. Partial wake: DCS 0x29 succeeds (trig #1), then MDP_BUSY stalls 120 Hz lock (trig #2).
+     *    panel.awake is true while panel.locked_120hz is false; retrying lock_120hz completes
+     *    120 Hz lock without redundantly re-sending DCS 0x29. */
+    assert(qcom_e6_standby_sleep(&panel, false) == QCOM_DSI_OK);
+    m.trig_count = 0u;
+    m.keep_mdp_busy_after_trig = 1u; /* assert MDP_BUSY right after DCS 0x29 completes */
+    assert(qcom_e6_standby_wake(&panel) == QCOM_DSI_ERR_MDP_BUSY);
+    assert(panel.awake && !panel.locked_120hz);
+
+    m.keep_mdp_busy_after_trig = 0u;
+    m.keep_mdp_busy = false;
+    m.log_count = 0u;
+    assert(qcom_e6_lock_120hz(&panel) == QCOM_DSI_OK);
+    assert(panel.awake && panel.locked_120hz);
+    assert(m.log_count == 9u);
+    assert(m.log[0].words[0] == 0xc0390003u && m.log[0].words[1] == 0xff5a5af0u);
+    assert(m.log[8].words[0] == 0x80150035u);
+}
+
+static void test_backlight_wake_dbv_preserves_lit_brightness(void)
+{
+    assert(QCOM_DSI_BL_WAKE_RETRY_MS == 50u);
+    assert(QCOM_DSI_MDP_QUIESCE_US == 20000u);
+
+    /* CoreBrightness pre-sleep ramp-down to kMinDbv (4) MUST NOT overwrite gLastLit. */
+    assert(!qcom_dsi_backlight_should_record_lit(0u, false));
+    assert(!qcom_dsi_backlight_should_record_lit(QCOM_E6_BL_MIN_DBV, false));
+    assert(qcom_dsi_backlight_should_record_lit(QCOM_E6_BL_MIN_DBV + 1u, false));
+    assert(qcom_dsi_backlight_should_record_lit(1623u, false));
+
+    /* Explicit user fuxi-slider drag to minimum IS honored. */
+    assert(!qcom_dsi_backlight_should_record_lit(0u, true));
+    assert(qcom_dsi_backlight_should_record_lit(QCOM_E6_BL_MIN_DBV, true));
+
+    /* Wake restore falls back to visible default DBV when gLastLit <= kMinDbv (non-slider). */
+    assert(qcom_dsi_backlight_wake_dbv(0u, false, QCOM_E6_BL_EXTENDED_MAX_DBV) == QCOM_E6_BL_DEFAULT_DBV);
+    assert(qcom_dsi_backlight_wake_dbv(QCOM_E6_BL_MIN_DBV, false, QCOM_E6_BL_EXTENDED_MAX_DBV) == QCOM_E6_BL_DEFAULT_DBV);
+    assert(qcom_dsi_backlight_wake_dbv(1623u, false, QCOM_E6_BL_EXTENDED_MAX_DBV) == 1623u);
+    assert(qcom_dsi_backlight_wake_dbv(QCOM_E6_BL_MIN_DBV, true, QCOM_E6_BL_EXTENDED_MAX_DBV) == QCOM_E6_BL_MIN_DBV);
+    assert(qcom_dsi_backlight_wake_dbv(QCOM_E6_BL_HBM_MAX_DBV, false, QCOM_E6_BL_EXTENDED_MAX_DBV) == QCOM_E6_BL_EXTENDED_MAX_DBV);
+}
+
 int main(void)
 {
     test_page_alignment();
@@ -807,6 +967,10 @@ int main(void)
     test_sticky_int_error_bit24_clears_and_recovers();
     test_mdp_busy_prevents_destructive_tpg_fifo_reset();
     test_dpu9_kickoff_serialization_hook();
-    printf("PASS: test_dsi_dcs_120hz (all 11 test suites passed)\n");
+    test_periodic_120hz_autorefresh_mdp_valley_zero_failures();
+    test_periodic_60hz_frame_burst_sleeps_and_succeeds();
+    test_partial_wake_failure_and_retry_recovery();
+    test_backlight_wake_dbv_preserves_lit_brightness();
+    printf("PASS: test_dsi_dcs_120hz (all 15 test suites passed)\n");
     return 0;
 }

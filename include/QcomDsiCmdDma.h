@@ -119,7 +119,14 @@ extern "C" {
 
 #define QCOM_DSI_MAX_TPG_WORDS          16u
 #define QCOM_DSI_DEFAULT_TIMEOUT_US     50000u
-#define QCOM_DSI_MDP_QUIESCE_US         8500u
+/* Wait up to 20 ms (> 2x 120 Hz frames and > 1x 60 Hz frame) for CMD-mode MDP_BUSY == 0.
+ * Under continuous 120 Hz INTF_1_TEAR_AUTOREFRESH, STATUS0.MDP_BUSY == 0 is an unlatched
+ * ~300-1000 us inter-frame idle valley: fine-poll (10 us for 200 us, then 25 us through
+ * 9500 us > 1 full 120 Hz period) so IOSleep(1) never aliases across the idle valley,
+ * then drop to 1 ms sleep steps beyond 9500 us for 60 Hz frames or stuck-MDP teardown. */
+#define QCOM_DSI_MDP_QUIESCE_US         20000u
+#define QCOM_DSI_MDP_FINE_POLL_US       9500u
+#define QCOM_DSI_MDP_FINE_STEP_US       25u
 #define QCOM_DSI_KICKOFF_QUIESCE_US     17000u
 #define QCOM_DSI_SPIN_BUDGET_US         200u
 
@@ -169,6 +176,8 @@ typedef struct {
     uint32_t deferred_resets;
     uint32_t last_err_sources;
     uint32_t last_err_mask0;
+    uint32_t max_mdp_wait_us;
+    uint32_t last_status0;
 } qcom_dsi_cmd_dma_stats_t;
 
 typedef struct {
