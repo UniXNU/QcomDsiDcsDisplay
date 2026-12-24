@@ -954,6 +954,19 @@ static void test_backlight_wake_dbv_preserves_lit_brightness(void)
     assert(qcom_dsi_backlight_wake_dbv(QCOM_E6_BL_HBM_MAX_DBV, false, QCOM_E6_BL_EXTENDED_MAX_DBV) == QCOM_E6_BL_EXTENDED_MAX_DBV);
 }
 
+static void test_wake_need_on_guard(void)
+{
+    /* Prior failed sleep left panel->awake == true; failed wake must NOT clear gNeedDisplayOn. */
+    assert(!qcom_dsi_backlight_wake_cleared_need_on(QCOM_DSI_ERR_NOT_CMD_MODE, true, true));
+    assert(!qcom_dsi_backlight_wake_cleared_need_on(QCOM_DSI_ERR_MDP_BUSY, true, true));
+    /* Partial wake: DCS 0x29 succeeded (false -> true), 120 Hz lock timed out. */
+    assert(qcom_dsi_backlight_wake_cleared_need_on(QCOM_DSI_ERR_MDP_BUSY, false, true));
+    /* Clean wake success always clears gNeedDisplayOn. */
+    assert(qcom_dsi_backlight_wake_cleared_need_on(QCOM_DSI_OK, true, true));
+    /* Failed wake while still asleep keeps gNeedDisplayOn armed. */
+    assert(!qcom_dsi_backlight_wake_cleared_need_on(QCOM_DSI_ERR_MDP_BUSY, false, false));
+}
+
 int main(void)
 {
     test_page_alignment();
@@ -971,6 +984,7 @@ int main(void)
     test_periodic_60hz_frame_burst_sleeps_and_succeeds();
     test_partial_wake_failure_and_retry_recovery();
     test_backlight_wake_dbv_preserves_lit_brightness();
-    printf("PASS: test_dsi_dcs_120hz (all 15 test suites passed)\n");
+    test_wake_need_on_guard();
+    printf("PASS: test_dsi_dcs_120hz (all 16 test suites passed)\n");
     return 0;
 }

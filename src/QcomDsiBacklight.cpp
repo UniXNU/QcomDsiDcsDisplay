@@ -47,6 +47,11 @@ uint32_t qcom_dsi_backlight_wake_dbv(uint32_t last_lit, bool slider_authoritativ
     }
     return restore;
 }
+
+bool qcom_dsi_backlight_wake_cleared_need_on(int rc, bool was_awake, bool now_awake)
+{
+    return rc == QCOM_DSI_OK || (!was_awake && now_awake);
+}
 }
 
 #if defined(KERNEL) || defined(XNU_KERNEL_PRIVATE)
@@ -186,12 +191,13 @@ class QcomDsiBacklight : public IOService {
 
         int rc = QCOM_DSI_OK;
         if (needOn) {
+            const bool wasAwake = panel->awake;
             if (targetDbv >= kMinDbv) {
                 panel->last_dbv = targetDbv;
             }
             rc = qcom_e6_standby_wake(panel);
             syncDmaStats(panel);
-            if (panel->awake) {
+            if (qcom_dsi_backlight_wake_cleared_need_on(rc, wasAwake, panel->awake)) {
                 __atomic_store_n(&gNeedDisplayOn, false, __ATOMIC_RELEASE);
             }
         } else if (need120) {
@@ -209,9 +215,12 @@ class QcomDsiBacklight : public IOService {
                 __atomic_store_n(&gWakePending, true, __ATOMIC_RELEASE);
                 const unsigned attempt = wakeRetries++;
                 if (attempt == 0u || (attempt & 15u) == 0u) {
-                    IOLog("qcom-dsi-bl: wake recovery retry #%u rc=%d awake=%u 120hz=%u st0=0x%x\n",
+                    const uint32_t ctrl = (panel->dma && panel->dma->io.rd32)
+                        ? panel->dma->io.rd32(panel->dma->io.cookie, QCOM_DSI_REG_CTRL)
+                        : 0u;
+                    IOLog("qcom-dsi-bl: wake recovery retry #%u rc=%d awake=%u 120hz=%u st0=0x%x ctrl=0x%x\n",
                           attempt + 1u, rc, panel->awake ? 1u : 0u, panel->locked_120hz ? 1u : 0u,
-                          panel->dma ? panel->dma->stats.last_status0 : 0u);
+                          panel->dma ? panel->dma->stats.last_status0 : 0u, ctrl);
                 }
                 retry->setTimeoutMS(attempt < 20u ? QCOM_DSI_BL_WAKE_RETRY_MS : 200u);
             }
