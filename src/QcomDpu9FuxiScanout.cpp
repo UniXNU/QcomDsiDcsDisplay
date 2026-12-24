@@ -375,7 +375,7 @@ static bool validateAndPlan(const FuxiDpu9State &st, const native_dpu::LayerDesc
                     L.video.bytes, L.video.matrix, L.video.tenBit, L.video.fullRange, L.video.transfer};
 
         if (L.video.enabled()) {
-            if (!sm8550_dpu9::isVideoFourcc(L.format)) return false;
+            if (L.ubwc.active || !sm8550_dpu9::isVideoFourcc(L.format)) return false;
             qcom_dpu9_qseed4_plan_t qplan{};
             if (!qcom_dpu9_plan_qseed4_ex(L.geom.sw, L.geom.sh, L.geom.dw, L.geom.dh,
                                           true, L.video.tenBit, &qplan))
@@ -496,6 +496,8 @@ static void programPipeAddresses(FuxiDpu9State &st, const sm8550_dpu9::rm::Assig
     } else if (L.video.enabled()) {
         st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrc0Addr, L.iova + L.video.yBase);
         st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrc1Addr, L.iova + L.video.uvBase);
+        st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrc2Addr, 0u);
+        st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrc3Addr, 0u);
     } else if (L.ubwc.active) {
         st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrc0Addr, L.iova + L.ubwc.pixelOffset);
         st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrc1Addr, 0u);
@@ -1218,6 +1220,7 @@ const NativeDpuBackendOps gFuxiDpu9Ops = {
     native_dpu::kCapMultiLayer |
         native_dpu::kCapSmartDma |
         native_dpu::kCapQseed4 |
+        native_dpu::kCapYuvNv12P010 |
         native_dpu::kCap10BitL10r |
         native_dpu::kCapFp16Rgha |
         native_dpu::kCapUbwcDirect |
