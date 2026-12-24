@@ -163,7 +163,15 @@ class QcomDsiBacklight : public IOService {
             self->retries = 0;
             self->applyDbv(next);
         }
-        if (next != self->to) sender->setTimeoutMS(QCOM_DSI_BL_FADE_STEP_MS);
+        if (next != self->to) {
+            sender->setTimeoutMS(QCOM_DSI_BL_FADE_STEP_MS);
+        } else if (next == 0u && !__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE)) {
+            if (qcom_samsung_e6_panel_t *panel = qcom_e6_kernel_panel()) {
+                if (panel->awake) {
+                    (void)qcom_e6_standby_sleep(panel, false);
+                }
+            }
+        }
     }
 
     void beginFade(uint32_t goal, uint32_t milliseconds) {
@@ -319,6 +327,8 @@ public:
         const bool wasOn = __atomic_exchange_n(&gDisplayPowered, on, __ATOMIC_ACQ_REL);
         if (on) {
             if (sleepPower) sleepPower->cancelTimeout();
+            if (fade) fade->cancelTimeout();
+            if (retry) retry->cancelTimeout();
             if (&fuxi_touch_display_power) fuxi_touch_display_power(true);
             if (&fuxi_sensors_display_power) fuxi_sensors_display_power(1);
             if (&fuxi_gnss_display_power) fuxi_gnss_display_power(true);
@@ -328,7 +338,7 @@ public:
 
             /* Unconditionally wake panel & re-lock 120 Hz + TE ON on display power ON. */
             if (qcom_samsung_e6_panel_t *panel = qcom_e6_kernel_panel()) {
-                if (!wasOn) {
+                if (!wasOn || !panel->awake) {
                     (void)qcom_e6_standby_wake(panel);
                 } else {
                     (void)qcom_e6_lock_120hz(panel);
@@ -356,17 +366,14 @@ public:
             if (&fuxi_gpu_display_power) fuxi_gpu_display_power(false);
             if (&fuxi_wifi_display_power) fuxi_wifi_display_power(false);
             if (sleepPower) sleepPower->setTimeoutMS(1500);
+            qcom_dpu9_cmd_vblank_kernel_suspend(false);
+            /* Fade smoothly to DBV=0 first; fadeStep issues HS DCS 0x28 standby_sleep
+             * cleanly on the workloop once brightness reaches 0 (no DSI bus race). */
             const uint32_t fadeMs = wasOn ? 185u : 0u;
             __atomic_store_n(&gForceSend, true, __ATOMIC_RELEASE);
             __atomic_store_n(&gRequest, (1ull << 63) | (uint64_t)fadeMs, __ATOMIC_RELEASE);
             __atomic_store_n(&gReqScheduled, true, __ATOMIC_RELEASE);
             request->setTimeoutUS(1);
-            qcom_dpu9_cmd_vblank_kernel_suspend(false);
-            if (wasOn) {
-                if (qcom_samsung_e6_panel_t *panel = qcom_e6_kernel_panel()) {
-                    (void)qcom_e6_standby_sleep(panel, false);
-                }
-            }
         }
     }
 

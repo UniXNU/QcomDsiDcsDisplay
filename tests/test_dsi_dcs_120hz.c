@@ -270,6 +270,25 @@ static void test_standby_sleep_and_wake_restores_120hz(void)
     const qcom_dsi_dcs_cmd_t *off_tbl = qcom_e6_off_cmds(&off_count);
     assert(off_tbl != NULL && off_count == QCOM_E6_OFF_CMD_COUNT);
 
+    /* Reversible standby (enter_sleep_in=false): HS DCS 0x28 only (never sends LDO shutdown 98/F6)
+     * followed by HS DCS 0x29 -> 9 HS 120 Hz + TE -> HS 53 28 -> HS 51 05 55 restore. */
+    assert(qcom_e6_standby_sleep(&panel, false) == QCOM_DSI_OK);
+    assert(!panel.awake && !panel.deep_slept && !panel.locked_120hz);
+    assert(m.log_count == 1u && !m.log[0].low_power && m.log[0].words[0] == 0x80050028u);
+    assert(m.total_delay_us >= 20000u);
+    m.log_count = 0u;
+    assert(qcom_e6_standby_wake(&panel) == QCOM_DSI_OK);
+    assert(panel.awake && !panel.deep_slept && panel.locked_120hz && panel.dimming_enabled);
+    assert(m.log_count == 12u);
+    assert(!m.log[0].low_power && m.log[0].words[0] == 0x80050029u);
+    assert(!m.log[1].low_power && m.log[1].words[0] == 0xc0390003u && m.log[1].words[1] == 0xff5a5af0u);
+    assert(!m.log[9].low_power && m.log[9].words[0] == 0x80150035u);
+    assert(!m.log[10].low_power && m.log[10].words[0] == 0x80152853u);
+    assert(!m.log[11].low_power && m.log[11].words[0] == 0xc0390003u && m.log[11].words[1] == 0xff550551u);
+
+    m.log_count = 0u;
+    m.total_delay_us = 0u;
+
     /* Sleep with MiCode 8-cmd off sequence + Sleep In (10) in LP mode (9 commands total). */
     assert(qcom_e6_standby_sleep(&panel, true) == QCOM_DSI_OK);
     assert(!panel.awake && panel.deep_slept && !panel.locked_120hz);
@@ -303,8 +322,8 @@ static void test_standby_sleep_and_wake_restores_120hz(void)
     m.log_count = 0u;
     assert(qcom_e6_standby_wake(&panel) == QCOM_DSI_OK);
     assert(panel.awake && !panel.deep_slept && panel.locked_120hz && panel.dimming_enabled);
-    assert(panel.lock_120hz_count == 1u);
-    assert(panel.wake_count == 1u);
+    assert(panel.lock_120hz_count == 2u);
+    assert(panel.wake_count == 2u);
     assert(m.log_count == 13u);
     assert(m.log[0].low_power && m.log[0].words[0] == 0x80050011u);
     assert(m.log[1].low_power && m.log[1].words[0] == 0x80050029u);

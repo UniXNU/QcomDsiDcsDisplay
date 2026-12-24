@@ -229,19 +229,27 @@ int qcom_e6_standby_sleep(qcom_samsung_e6_panel_t *panel, bool enter_sleep_in)
         return QCOM_DSI_ERR_INVALID_ARG;
     }
 
-    qcom_dsi_dcs_cmd_t seq[QCOM_E6_OFF_CMD_COUNT + 1u];
-    memcpy(seq, k_e6_off_cmds, sizeof(k_e6_off_cmds));
-    size_t count = QCOM_E6_OFF_CMD_COUNT;
-
-    if (enter_sleep_in) {
-        seq[count].dt = QCOM_MIPI_DSI_DCS_SHORT_WRITE;
-        seq[count].payload_len = 1u;
-        seq[count].payload = k_e6_sleep_in;
-        seq[count].post_delay_us = 120000u;
-        count += 1u;
+    int rc;
+    if (!enter_sleep_in) {
+        /* Reversible standby blanking while UEFI-initialized panel stays powered without
+         * a full hardware reset + mdss-dsi-on-command: send ONLY MIPI DCS 0x28 (Display Off)
+         * in HS mode. Sending MiCode's full power-down registers (98 01 09 80 / F6 02)
+         * shuts down E6 internal LDOs and cannot be reversed by DCS 0x29 alone. */
+        const qcom_dsi_dcs_cmd_t standby_off = {
+            QCOM_MIPI_DSI_DCS_SHORT_WRITE, 1u, k_e6_disp_off, 20000u,
+        };
+        rc = qcom_dsi_cmd_dma_tx_batch(panel->dma, &standby_off, 1u, QCOM_DSI_TX_HS);
+    } else {
+        /* Full panel power-down before rail teardown (MiCode m3_panel_common.dtsi + Sleep In). */
+        qcom_dsi_dcs_cmd_t seq[QCOM_E6_OFF_CMD_COUNT + 1u];
+        memcpy(seq, k_e6_off_cmds, sizeof(k_e6_off_cmds));
+        seq[QCOM_E6_OFF_CMD_COUNT].dt = QCOM_MIPI_DSI_DCS_SHORT_WRITE;
+        seq[QCOM_E6_OFF_CMD_COUNT].payload_len = 1u;
+        seq[QCOM_E6_OFF_CMD_COUNT].payload = k_e6_sleep_in;
+        seq[QCOM_E6_OFF_CMD_COUNT].post_delay_us = 120000u;
+        rc = qcom_dsi_cmd_dma_tx_batch(panel->dma, seq, QCOM_E6_OFF_CMD_COUNT + 1u, QCOM_DSI_TX_LP);
     }
 
-    const int rc = qcom_dsi_cmd_dma_tx_batch(panel->dma, seq, count, QCOM_DSI_TX_LP);
     if (rc == QCOM_DSI_OK) {
         panel->awake = false;
         panel->deep_slept = enter_sleep_in;
@@ -259,6 +267,7 @@ int qcom_e6_standby_wake(qcom_samsung_e6_panel_t *panel)
     static const uint8_t k_sleep_out[] = {QCOM_DCS_EXIT_SLEEP_MODE};
     static const uint8_t k_disp_on[]   = {QCOM_DCS_SET_DISPLAY_ON};
 
+    const qcom_dsi_tx_mode_t tx_mode = panel->deep_slept ? QCOM_DSI_TX_LP : QCOM_DSI_TX_HS;
     qcom_dsi_dcs_cmd_t wake_seq[2];
     size_t count = 0u;
     if (panel->deep_slept) {
@@ -274,7 +283,7 @@ int qcom_e6_standby_wake(qcom_samsung_e6_panel_t *panel)
     wake_seq[count].post_delay_us = 20000u;
     count += 1u;
 
-    int rc = qcom_dsi_cmd_dma_tx_batch(panel->dma, wake_seq, count, QCOM_DSI_TX_LP);
+    int rc = qcom_dsi_cmd_dma_tx_batch(panel->dma, wake_seq, count, tx_mode);
     if (rc != QCOM_DSI_OK) {
         return rc;
     }
