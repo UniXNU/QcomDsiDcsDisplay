@@ -158,6 +158,7 @@ void testV2OpsAndDefaults() {
     assert(nativeDpuBackendHasV2(ops));
     assert((ops->capabilities & native_dpu::kCapMultiLayer) != 0u);
     assert((ops->capabilities & native_dpu::kCapDefaultMultiLayer) != 0u);
+    assert((ops->capabilities & native_dpu::kCapYuvNv12P010) != 0u);
     assert((ops->capabilities & native_dpu::kCapUbwcCompanion) != 0u);
     assert(nativeDpuBackendDefaultLayers(ops) == 4u);
     assert(nativeDpuBackendSlotMask(ops, true) == 0x0fffu);
@@ -312,6 +313,27 @@ void testCsc10Fp16AndPipeTransitions() {
     assert(hw.rdMdp(vig0 + 0x0a18u) == (1u << 20));            /* UV phase step = step/2 */
     assert(hw.rdMdp(vig0 + 0x0a44u) == ((960u << 16) | 540u)); /* UV src size = src/2 */
     assert(hw.rdMdp(vig0 + sm8550_dpu9::kSsppQseed4OpMode) == (1u | (3u << 16) | (1u << 14) | (1u << 12) | (3u << 24)));
+    assert(hw.rdMdp(vig0 + sm8550_dpu9::kSsppSrc0Addr) == vid.iova + vid.video.yBase);
+    assert(hw.rdMdp(vig0 + sm8550_dpu9::kSsppSrc1Addr) == vid.iova + vid.video.uvBase);
+    assert(hw.rdMdp(vig0 + sm8550_dpu9::kSsppSrc2Addr) == 0u);
+    assert(hw.rdMdp(vig0 + sm8550_dpu9::kSsppSrc3Addr) == 0u);
+    assert(hw.rdMdp(vig0 + sm8550_dpu9::kSsppSrcYstride0) == ((1088u << 16) | 1088u));
+
+    /* 1b. Reject malformed YUV+UBWC layer (matches ShengDpu9Backend::validateAndPlan). */
+    native_dpu::LayerDesc badVidUbwc = vid;
+    badVidUbwc.ubwc = {true, 4096u, 1024u, 64u, 4096u + 1920u * 1024u};
+    assert(!ops->canScanout(ops->context, &badVidUbwc, 1u));
+
+    /* 1c. Present 10-bit P010 full-range ('xf20') -> DX format (no NON_DX bit 14), full-range preClamp=1023, preBias Y=0. */
+    native_dpu::LayerDesc p010 = vid;
+    p010.format = native_dpu::kFmtP010Full;
+    p010.stride = 2176u;
+    p010.video = {0u, 2176u * 1920u, 2176u, 2176u, 2176u * 1920u * 3u / 2u, 2020u, true, true, 0u};
+    assert(ops->presentWithBackground(ops->context, &p010, 1u, 0u, false, nullptr));
+    assert(hw.rdMdp(vig0 + sm8550_dpu9::kSsppSrcYstride0) == ((2176u << 16) | 2176u));
+    assert(hw.rdMdp(vig0 + 0x1a18u) == 1023u); /* full-range preClamp Y */
+    assert(hw.rdMdp(vig0 + 0x1a30u) == 0u);    /* full-range preBias Y */
+    assert(hw.rdMdp(vig0 + sm8550_dpu9::kSsppQseed4OpMode) == (1u | (3u << 16) | (1u << 12) | (3u << 24))); /* isDx=true -> bit 14 clear */
 
     /* 2. Switch VIG0 to FP16 Linear ('RGhA', Transfer::Linear=1) -> CSC10 MUST clear (+0x1a00=0) and FP16 enable (+0x200=1<<4). */
     native_dpu::LayerDesc fp16 = makeRgbLayer(0x51000000u, 0x91000000ull, 0, 0, 1080, 2400,
