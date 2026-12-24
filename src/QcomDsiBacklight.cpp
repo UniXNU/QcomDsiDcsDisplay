@@ -497,9 +497,10 @@ OSDefineMetaClassAndStructors(QcomDsiBacklight, IOService)
 #endif
 
 extern "C" void qcom_dsi_backlight_display_power(bool on) {
-    __atomic_store_n(&gDisplayPowered, on, __ATOMIC_RELEASE);
     if (auto *instance = __atomic_load_n(&QcomDsiBacklight::gInstance, __ATOMIC_ACQUIRE)) {
         instance->onDisplayPower(on);
+    } else {
+        __atomic_store_n(&gDisplayPowered, on, __ATOMIC_RELEASE);
     }
 }
 
