@@ -316,6 +316,10 @@ typedef struct {
 } qcom_dpu9_fuxi_host_io_t;
 
 void qcom_dpu9_fuxi_host_reset(const qcom_dpu9_fuxi_host_io_t *io);
+void qcom_dpu9_fuxi_host_set_dsi_lock(void (*lock_fn)(void *cookie),
+                                      void (*unlock_fn)(void *cookie),
+                                      void *cookie);
+bool qcom_dpu9_fuxi_host_ctl0_flush_pending(void *cookie);
 void qcom_dpu9_fuxi_host_exercise_rec1_and_ext4(uint32_t rec0_iova, uint32_t rec0_stride,
                                                 uint32_t rec1_iova, uint32_t rec1_stride,
                                                 bool time_mx, uint32_t dma4_iova);

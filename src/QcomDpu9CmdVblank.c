@@ -334,6 +334,14 @@ void qcom_dpu9_cmd_vblank_probe(void)
     k_vb_wr_mdp(k, QCOM_DPU9_INTF1_TEAR_INTR_EN, cur_en & ~QCOM_DPU9_TEAR_IRQ_RD_PTR);
     k_vb_wr_mdp(k, QCOM_DPU9_INTF1_TEAR_INTR_CLR, QCOM_DPU9_TEAR_IRQ_RD_PTR);
 
+    /* Mask polled-only DSI0 IRQ enable bits in DSI0_INTR_CTRL (0x110) before attaching
+     * shared GIC SPI 83 so UEFI leftover DSI0 masks cannot assert MDSS_HW_INTR_STATUS
+     * bit 4 (QCOM_DPU9_MDSS_INTR_DSI0) and trip vb->faulted. */
+    qcom_dsi_cmd_dma_t *dsi = qcom_dsi0_kernel_dma();
+    if (dsi) {
+        qcom_dsi_cmd_dma_mask_irqs(dsi);
+    }
+
     if (armcpu_spi_attach(QCOM_DPU9_MDSS_GIC_INTID, false, qcom_dpu9_cmd_vblank_isr,
                           &k->vb, NULL, NULL) != 0) {
         k->mdss_map->release();
@@ -397,6 +405,10 @@ void qcom_dpu9_cmd_vblank_kernel_resume(void)
     qcom_dpu9_kernel_vblank_t *k = __atomic_load_n(&g_kernel_vb, __ATOMIC_ACQUIRE);
     if (!k) {
         return;
+    }
+    qcom_dsi_cmd_dma_t *dsi = qcom_dsi0_kernel_dma();
+    if (dsi) {
+        qcom_dsi_cmd_dma_mask_irqs(dsi);
     }
     const bool reprogrammed = (__atomic_load_n(&k->vb.te_reset_pending, __ATOMIC_ACQUIRE) != 0u);
     qcom_dpu9_cmd_vblank_resume(&k->vb);

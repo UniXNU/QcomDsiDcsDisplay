@@ -25,6 +25,7 @@ extern "C" {
 /* MDSS top-level IRQ status (MDSS-relative). */
 #define QCOM_DPU9_MDSS_HW_INTR_STATUS   0x010u
 #define QCOM_DPU9_MDSS_INTR_MDP         (1u << 0)
+#define QCOM_DPU9_MDSS_INTR_DSI0        (1u << 4)
 
 /* MDP INTF_1 (DSI0) base and CMD-mode TEAR registers (MDP-relative). */
 #define QCOM_DPU9_INTF1_BASE            0x35000u

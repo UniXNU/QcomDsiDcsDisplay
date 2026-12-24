@@ -10,7 +10,98 @@
 #include <mach/vm_param.h>
 #endif
 
-void qcom_dsi_cmd_dma_init(qcom_dsi_cmd_dma_t *dma, const qcom_dsi_io_ops_t *io)
+static inline uint32_t dsi_rd(const qcom_dsi_cmd_dma_t *dma, uint32_t reg)
+{
+    return dma->io.rd32(dma->io.cookie, reg);
+}
+
+static inline void dsi_wr(const qcom_dsi_cmd_dma_t *dma, uint32_t reg, uint32_t value)
+{
+    dma->io.wr32(dma->io.cookie, reg, value);
+    if (dma->io.barrier) {
+        dma->io.barrier(dma->io.cookie);
+    }
+}
+
+static inline void dsi_delay(const qcom_dsi_cmd_dma_t *dma, uint32_t us)
+{
+    if (dma->io.delay_us && us > 0u) {
+        dma->io.delay_us(dma->io.cookie, us);
+    }
+}
+
+/* Read & clear underlying SM8550 DSI0 error status registers and W1C DSI_INTR_CTRL BIT 24
+ * (QCOM_DSI_INT_ERROR) while keeping all polled-only IRQ enable mask bits cleared to 0. */
+static void dsi_clear_link_errors_locked(qcom_dsi_cmd_dma_t *dma)
+{
+    uint32_t err_sources = 0u;
+    const uint32_t err_mask0 = dsi_rd(dma, QCOM_DSI_REG_ERR_INT_MASK0);
+    const uint32_t intr = dsi_rd(dma, QCOM_DSI_REG_INTR_CTRL);
+
+    const uint32_t st0 = dsi_rd(dma, QCOM_DSI_REG_STATUS0);
+    if ((st0 & QCOM_DSI_STATUS0_INTERLEAVE_ERR) != 0u) {
+        err_sources |= QCOM_DSI_ERR_SRC_INTERLEAVE;
+        dsi_wr(dma, QCOM_DSI_REG_STATUS0, QCOM_DSI_STATUS0_INTERLEAVE_ERR);
+    }
+
+    const uint32_t fifo = dsi_rd(dma, QCOM_DSI_REG_FIFO_STATUS) & QCOM_DSI_FIFO_ERR_MASK;
+    if (fifo != 0u) {
+        err_sources |= QCOM_DSI_ERR_SRC_FIFO;
+        dsi_wr(dma, QCOM_DSI_REG_FIFO_STATUS, fifo);
+    }
+
+    const uint32_t ack = dsi_rd(dma, QCOM_DSI_REG_ACK_ERR_STATUS);
+    if (ack != 0u) {
+        err_sources |= QCOM_DSI_ERR_SRC_ACK;
+        /* Qualcomm DSI hardware requires writing status followed by 0 to clear ACK_ERR_STATUS. */
+        dsi_wr(dma, QCOM_DSI_REG_ACK_ERR_STATUS, ack);
+        dsi_wr(dma, QCOM_DSI_REG_ACK_ERR_STATUS, 0u);
+    }
+
+    const uint32_t phy = dsi_rd(dma, QCOM_DSI_REG_DLN0_PHY_ERR) & QCOM_DSI_DLN0_PHY_ERR_MASK;
+    if (phy != 0u) {
+        err_sources |= QCOM_DSI_ERR_SRC_PHY;
+        dsi_wr(dma, QCOM_DSI_REG_DLN0_PHY_ERR, phy);
+    }
+
+    const uint32_t to = dsi_rd(dma, QCOM_DSI_REG_TIMEOUT_STATUS) & QCOM_DSI_TIMEOUT_ERR_MASK;
+    if (to != 0u) {
+        err_sources |= QCOM_DSI_ERR_SRC_TIMEOUT;
+        dsi_wr(dma, QCOM_DSI_REG_TIMEOUT_STATUS, to);
+    }
+
+    const uint32_t clk = dsi_rd(dma, QCOM_DSI_REG_CLK_STATUS) & QCOM_DSI_CLK_STATUS_PLL_UNLOCK;
+    if (clk != 0u) {
+        err_sources |= QCOM_DSI_ERR_SRC_PLL_UNLOCK;
+        dsi_wr(dma, QCOM_DSI_REG_CLK_STATUS, clk);
+    }
+
+    const uint32_t keep = intr & ~(QCOM_DSI_INT_STATUS_BITS | QCOM_DSI_INT_ENABLE_MASK_BITS);
+    dsi_wr(dma, QCOM_DSI_REG_INTR_CTRL, keep | QCOM_DSI_INT_ERROR | QCOM_DSI_INT_CMD_DMA_DONE);
+
+    dma->stats.error_clears += 1u;
+    dma->stats.last_err_sources = err_sources;
+    dma->stats.last_err_mask0 = err_mask0;
+}
+
+static void dsi_mask_irqs_locked(qcom_dsi_cmd_dma_t *dma)
+{
+    if (!dma || !dma->initialized) {
+        return;
+    }
+    const uint32_t cur = dsi_rd(dma, QCOM_DSI_REG_INTR_CTRL);
+    if ((cur & QCOM_DSI_INT_ERROR) != 0u) {
+        dsi_clear_link_errors_locked(dma);
+    }
+    const uint32_t after = dsi_rd(dma, QCOM_DSI_REG_INTR_CTRL);
+    const uint32_t keep = after & ~(QCOM_DSI_INT_STATUS_BITS | QCOM_DSI_INT_ENABLE_MASK_BITS);
+    dsi_wr(dma, QCOM_DSI_REG_INTR_CTRL, keep | (after & QCOM_DSI_INT_STATUS_BITS));
+}
+
+static void qcom_dsi_cmd_dma_init_common(
+    qcom_dsi_cmd_dma_t *dma,
+    const qcom_dsi_io_ops_t *io,
+    bool take_lock)
 {
     if (!dma) {
         return;
@@ -22,6 +113,50 @@ void qcom_dsi_cmd_dma_init(qcom_dsi_cmd_dma_t *dma, const qcom_dsi_io_ops_t *io)
     dma->timeout_us = QCOM_DSI_DEFAULT_TIMEOUT_US;
     dma->virtual_channel = 0u;
     dma->initialized = (io && io->rd32 && io->wr32);
+    if (dma->initialized) {
+        if (take_lock) {
+            qcom_dsi_cmd_dma_mask_irqs(dma);
+        } else {
+            dsi_mask_irqs_locked(dma);
+        }
+    }
+}
+
+void qcom_dsi_cmd_dma_init(qcom_dsi_cmd_dma_t *dma, const qcom_dsi_io_ops_t *io)
+{
+    qcom_dsi_cmd_dma_init_common(dma, io, true);
+}
+
+void qcom_dsi_cmd_dma_mask_irqs(qcom_dsi_cmd_dma_t *dma)
+{
+    if (!dma || !dma->initialized) {
+        return;
+    }
+    if (dma->io.lock) {
+        dma->io.lock(dma->io.cookie);
+    }
+    dsi_mask_irqs_locked(dma);
+    if (dma->io.unlock) {
+        dma->io.unlock(dma->io.cookie);
+    }
+}
+
+void qcom_dsi_cmd_dma_set_busy_hook(
+    qcom_dsi_cmd_dma_t *dma,
+    qcom_dsi_busy_fn_t is_kickoff_pending,
+    void *cookie)
+{
+    if (!dma) {
+        return;
+    }
+    if (dma->io.lock) {
+        dma->io.lock(dma->io.cookie);
+    }
+    dma->is_kickoff_pending = is_kickoff_pending;
+    dma->busy_cookie = cookie;
+    if (dma->io.unlock) {
+        dma->io.unlock(dma->io.cookie);
+    }
 }
 
 int qcom_dsi_pack_short(
@@ -137,24 +272,35 @@ int qcom_dsi_pack_dcs(
     return QCOM_DSI_ERR_INVALID_ARG;
 }
 
-static inline uint32_t dsi_rd(const qcom_dsi_cmd_dma_t *dma, uint32_t reg)
+static bool dsi_wait_mdp_idle_locked(const qcom_dsi_cmd_dma_t *dma, uint32_t budget_us)
 {
-    return dma->io.rd32(dma->io.cookie, reg);
+    uint32_t waited_us = 0u;
+    while ((dsi_rd(dma, QCOM_DSI_REG_STATUS0) & QCOM_DSI_STATUS0_MDP_BUSY) != 0u) {
+        if (waited_us >= budget_us) {
+            return false;
+        }
+        const uint32_t step = (waited_us < QCOM_DSI_SPIN_BUDGET_US) ? 10u : 1000u;
+        const uint32_t rem = budget_us - waited_us;
+        const uint32_t dt = (step < rem) ? step : rem;
+        dsi_delay(dma, dt);
+        waited_us += dt;
+    }
+    return true;
 }
 
-static inline void dsi_wr(const qcom_dsi_cmd_dma_t *dma, uint32_t reg, uint32_t value)
+static void dsi_restore_tpg_dma_locked(
+    const qcom_dsi_cmd_dma_t *dma,
+    uint32_t saved_dma,
+    uint32_t saved_sched,
+    uint32_t saved_len)
 {
-    dma->io.wr32(dma->io.cookie, reg, value);
-    if (dma->io.barrier) {
-        dma->io.barrier(dma->io.cookie);
-    }
-}
-
-static inline void dsi_delay(const qcom_dsi_cmd_dma_t *dma, uint32_t us)
-{
-    if (dma->io.delay_us && us > 0u) {
-        dma->io.delay_us(dma->io.cookie, us);
-    }
+    dsi_wr(dma, QCOM_DSI_REG_TPG_CTRL, 0u);
+    dsi_wr(dma, QCOM_DSI_REG_TPG_FIFO_RESET, 1u);
+    dsi_delay(dma, 2u);
+    dsi_wr(dma, QCOM_DSI_REG_TPG_FIFO_RESET, 0u);
+    dsi_wr(dma, QCOM_DSI_REG_CMD_DMA_CTRL, saved_dma);
+    dsi_wr(dma, QCOM_DSI_REG_DMA_SCHEDULE_CTRL, saved_sched);
+    dsi_wr(dma, QCOM_DSI_REG_DMA_LEN, saved_len);
 }
 
 static int tx_words_locked(
@@ -167,14 +313,38 @@ static int tx_words_locked(
         return QCOM_DSI_ERR_NOT_CMD_MODE;
     }
 
-    /* Serialize against active CMD-mode MDP pixel bursts before touching TPG/DMA. */
-    uint32_t mdp_wait_us = 0u;
-    while ((dsi_rd(dma, QCOM_DSI_REG_STATUS0) & QCOM_DSI_STATUS0_MDP_BUSY) != 0u) {
-        if (mdp_wait_us >= QCOM_DSI_MDP_QUIESCE_US) {
-            return QCOM_DSI_ERR_MDP_BUSY;
+    /* Wait for any already-armed DPU9 CMD-mode CTL_0 kickoff to latch on TE before touching DSI0. */
+    if (dma->is_kickoff_pending) {
+        uint32_t kickoff_wait_us = 0u;
+        bool saw_pending = false;
+        while (dma->is_kickoff_pending(dma->busy_cookie)) {
+            saw_pending = true;
+            if (kickoff_wait_us >= QCOM_DSI_KICKOFF_QUIESCE_US) {
+                break;
+            }
+            const uint32_t step = (kickoff_wait_us < QCOM_DSI_SPIN_BUDGET_US) ? 10u : 1000u;
+            const uint32_t rem = QCOM_DSI_KICKOFF_QUIESCE_US - kickoff_wait_us;
+            const uint32_t dt = (step < rem) ? step : rem;
+            dsi_delay(dma, dt);
+            kickoff_wait_us += dt;
         }
-        dsi_delay(dma, 10u);
-        mdp_wait_us += 10u;
+        if (saw_pending && !dma->is_kickoff_pending(dma->busy_cookie)) {
+            /* Let TE-triggered MDP pixel burst assert STATUS0.MDP_BUSY before inspecting idle state. */
+            dsi_delay(dma, 50u);
+        }
+    }
+
+    /* Serialize against active CMD-mode MDP pixel bursts before touching TPG/DMA. */
+    if (!dsi_wait_mdp_idle_locked(dma, QCOM_DSI_MDP_QUIESCE_US)) {
+        dma->stats.tx_fail += 1u;
+        dma->stats.last_err = QCOM_DSI_ERR_MDP_BUSY;
+        return QCOM_DSI_ERR_MDP_BUSY;
+    }
+
+    /* Finish any TPG/DMA teardown safely deferred when MDP_BUSY was active on a prior TX. */
+    if (dma->pending_restore) {
+        dsi_restore_tpg_dma_locked(dma, dma->saved_dma, dma->saved_sched, dma->saved_len);
+        dma->pending_restore = false;
     }
 
     if ((dsi_rd(dma, QCOM_DSI_REG_STATUS0) & QCOM_DSI_STATUS0_DMA_BUSY) != 0u) {
@@ -184,16 +354,22 @@ static int tx_words_locked(
         return QCOM_DSI_ERR_TPG_IN_USE;
     }
     if ((dsi_rd(dma, QCOM_DSI_REG_INTR_CTRL) & QCOM_DSI_INT_ERROR) != 0u) {
-        return QCOM_DSI_ERR_LINK_PRE_ERR;
+        dsi_clear_link_errors_locked(dma);
+        if ((dsi_rd(dma, QCOM_DSI_REG_INTR_CTRL) & QCOM_DSI_INT_ERROR) != 0u) {
+            dma->stats.tx_fail += 1u;
+            dma->stats.last_err = QCOM_DSI_ERR_LINK_PRE_ERR;
+            return QCOM_DSI_ERR_LINK_PRE_ERR;
+        }
     }
 
     const uint32_t saved_dma = dsi_rd(dma, QCOM_DSI_REG_CMD_DMA_CTRL);
     const uint32_t saved_sched = dsi_rd(dma, QCOM_DSI_REG_DMA_SCHEDULE_CTRL);
     const uint32_t saved_len = dsi_rd(dma, QCOM_DSI_REG_DMA_LEN);
 
-    /* Clear stale CMD_DMA_DONE W1C status while preserving IRQ mask bits. */
-    dsi_wr(dma, QCOM_DSI_REG_INTR_CTRL,
-           (dsi_rd(dma, QCOM_DSI_REG_INTR_CTRL) & ~QCOM_DSI_INT_STATUS_BITS) | QCOM_DSI_INT_CMD_DMA_DONE);
+    /* Clear stale CMD_DMA_DONE W1C status and keep all polled-only IRQ enable bits masked to 0. */
+    const uint32_t pre_intr = dsi_rd(dma, QCOM_DSI_REG_INTR_CTRL);
+    const uint32_t pre_keep = pre_intr & ~(QCOM_DSI_INT_STATUS_BITS | QCOM_DSI_INT_ENABLE_MASK_BITS);
+    dsi_wr(dma, QCOM_DSI_REG_INTR_CTRL, pre_keep | QCOM_DSI_INT_CMD_DMA_DONE);
 
     /* Enable TPG Command-DMA FIFO and push words in 64-bit pairs. */
     dsi_wr(dma, QCOM_DSI_REG_TPG_CTRL, QCOM_DSI_TPG_CTRL_CMD_FIFO);
@@ -226,19 +402,35 @@ static int tx_words_locked(
             rc = QCOM_DSI_OK;
             break;
         }
-        dsi_delay(dma, 10u);
-        elapsed_us += 10u;
+        const uint32_t step = (elapsed_us < QCOM_DSI_SPIN_BUDGET_US) ? 10u : 1000u;
+        const uint32_t rem = limit_us - elapsed_us;
+        const uint32_t dt = (step < rem) ? step : rem;
+        dsi_delay(dma, dt);
+        elapsed_us += dt;
     }
 
-    /* Always restore TPG and DMA registers so CMD-mode pixel scanout is never disturbed. */
-    dsi_wr(dma, QCOM_DSI_REG_INTR_CTRL,
-           (intr_status & ~QCOM_DSI_INT_STATUS_BITS) | QCOM_DSI_INT_CMD_DMA_DONE);
-    dsi_wr(dma, QCOM_DSI_REG_TPG_CTRL, 0u);
-    dsi_wr(dma, QCOM_DSI_REG_TPG_FIFO_RESET, 1u);
-    dsi_wr(dma, QCOM_DSI_REG_TPG_FIFO_RESET, 0u);
-    dsi_wr(dma, QCOM_DSI_REG_CMD_DMA_CTRL, saved_dma);
-    dsi_wr(dma, QCOM_DSI_REG_DMA_SCHEDULE_CTRL, saved_sched);
-    dsi_wr(dma, QCOM_DSI_REG_DMA_LEN, saved_len);
+    /* Acknowledge CMD_DMA_DONE and clear sticky BIT 24 (ERROR) + underlying error registers
+     * while keeping polled-only IRQ enable bits masked to 0. */
+    intr_status = dsi_rd(dma, QCOM_DSI_REG_INTR_CTRL);
+    if (rc == QCOM_DSI_ERR_LINK_POST_ERR || (intr_status & QCOM_DSI_INT_ERROR) != 0u) {
+        dsi_clear_link_errors_locked(dma);
+    } else {
+        const uint32_t post_keep = intr_status & ~(QCOM_DSI_INT_STATUS_BITS | QCOM_DSI_INT_ENABLE_MASK_BITS);
+        dsi_wr(dma, QCOM_DSI_REG_INTR_CTRL, post_keep | QCOM_DSI_INT_CMD_DMA_DONE);
+    }
+
+    /* Safe teardown: NEVER pulse TPG_FIFO_RESET or clobber CMD_DMA_CTRL/DMA_SCHEDULE_CTRL/DMA_LEN
+     * while STATUS0.MDP_BUSY is asserted. Wait boundedly for MDP idle; if still busy, defer restore. */
+    if (dsi_wait_mdp_idle_locked(dma, QCOM_DSI_MDP_QUIESCE_US)) {
+        dsi_restore_tpg_dma_locked(dma, saved_dma, saved_sched, saved_len);
+        dma->pending_restore = false;
+    } else {
+        dma->pending_restore = true;
+        dma->saved_dma = saved_dma;
+        dma->saved_sched = saved_sched;
+        dma->saved_len = saved_len;
+        dma->stats.deferred_resets += 1u;
+    }
 
     if (elapsed_us > dma->stats.max_tx_us) {
         dma->stats.max_tx_us = elapsed_us;
@@ -337,6 +529,42 @@ typedef struct {
 } qcom_dsi0_kernel_ctx_t;
 
 static qcom_dsi0_kernel_ctx_t g_dsi0_kernel;
+static IOLock *volatile g_dsi0_shared_lock;
+
+static IOLock *dsi0_ensure_shared_lock(void)
+{
+    IOLock *lock = __atomic_load_n(&g_dsi0_shared_lock, __ATOMIC_ACQUIRE);
+    if (lock) {
+        return lock;
+    }
+    IOLock *fresh = IOLockAlloc();
+    if (!fresh) {
+        return NULL;
+    }
+    IOLock *expected = NULL;
+    if (!__atomic_compare_exchange_n(&g_dsi0_shared_lock, &expected, fresh, false,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        IOLockFree(fresh);
+        return expected;
+    }
+    return fresh;
+}
+
+void qcom_dsi_cmd_lock(void)
+{
+    IOLock *lock = dsi0_ensure_shared_lock();
+    if (lock) {
+        IOLockLock(lock);
+    }
+}
+
+void qcom_dsi_cmd_unlock(void)
+{
+    IOLock *lock = __atomic_load_n(&g_dsi0_shared_lock, __ATOMIC_ACQUIRE);
+    if (lock) {
+        IOLockUnlock(lock);
+    }
+}
 
 static uint32_t k_dsi0_rd32(void *cookie, uint32_t off)
 {
@@ -353,7 +581,7 @@ static void k_dsi0_wr32(void *cookie, uint32_t off, uint32_t val)
 static void k_dsi0_delay_us(void *cookie, uint32_t us)
 {
     (void)cookie;
-    if (us >= 2000u) {
+    if (us >= 1000u) {
         IOSleep(us / 1000u);
     } else {
         IODelay(us);
@@ -384,41 +612,42 @@ static void k_dsi0_unlock(void *cookie)
 
 qcom_dsi_cmd_dma_t *qcom_dsi0_kernel_dma(void)
 {
-    if (g_dsi0_kernel.ready) {
+    if (__atomic_load_n(&g_dsi0_kernel.ready, __ATOMIC_ACQUIRE)) {
         return &g_dsi0_kernel.dma;
     }
-    uint64_t base = 0u, span = 0u, off = 0u;
-    if (!qcom_dsi_page_align(QCOM_DSI0_PHYS_BASE, QCOM_DSI0_MMIO_SIZE,
-                             (uint64_t)PAGE_SIZE, &base, &span, &off)) {
-        return NULL;
-    }
-    IODeviceMemory *mem = IODeviceMemory::withRange(base, span);
-    IOMemoryMap *map = mem ? mem->map(kIOMapAnywhere | kIOMapInhibitCache) : NULL;
-    if (mem) {
-        mem->release();
-    }
-    if (!map) {
-        return NULL;
-    }
-    IOLock *lock = IOLockAlloc();
+    IOLock *lock = dsi0_ensure_shared_lock();
     if (!lock) {
-        map->release();
         return NULL;
     }
-    g_dsi0_kernel.map = map;
-    g_dsi0_kernel.va = (volatile uint8_t *)(map->getVirtualAddress() + off);
-    g_dsi0_kernel.lock = lock;
-    qcom_dsi_io_ops_t ops = {
-        &g_dsi0_kernel,
-        k_dsi0_rd32,
-        k_dsi0_wr32,
-        k_dsi0_delay_us,
-        k_dsi0_barrier,
-        k_dsi0_lock,
-        k_dsi0_unlock,
-    };
-    qcom_dsi_cmd_dma_init(&g_dsi0_kernel.dma, &ops);
-    g_dsi0_kernel.ready = true;
-    return &g_dsi0_kernel.dma;
+    IOLockLock(lock);
+    if (!__atomic_load_n(&g_dsi0_kernel.ready, __ATOMIC_RELAXED)) {
+        uint64_t base = 0u, span = 0u, off = 0u;
+        if (qcom_dsi_page_align(QCOM_DSI0_PHYS_BASE, QCOM_DSI0_MMIO_SIZE,
+                                (uint64_t)PAGE_SIZE, &base, &span, &off)) {
+            IODeviceMemory *mem = IODeviceMemory::withRange(base, span);
+            IOMemoryMap *map = mem ? mem->map(kIOMapAnywhere | kIOMapInhibitCache) : NULL;
+            if (mem) {
+                mem->release();
+            }
+            if (map) {
+                g_dsi0_kernel.map = map;
+                g_dsi0_kernel.va = (volatile uint8_t *)(map->getVirtualAddress() + off);
+                g_dsi0_kernel.lock = lock;
+                qcom_dsi_io_ops_t ops = {
+                    &g_dsi0_kernel,
+                    k_dsi0_rd32,
+                    k_dsi0_wr32,
+                    k_dsi0_delay_us,
+                    k_dsi0_barrier,
+                    k_dsi0_lock,
+                    k_dsi0_unlock,
+                };
+                qcom_dsi_cmd_dma_init_common(&g_dsi0_kernel.dma, &ops, false);
+                __atomic_store_n(&g_dsi0_kernel.ready, true, __ATOMIC_RELEASE);
+            }
+        }
+    }
+    IOLockUnlock(lock);
+    return __atomic_load_n(&g_dsi0_kernel.ready, __ATOMIC_ACQUIRE) ? &g_dsi0_kernel.dma : NULL;
 }
 #endif

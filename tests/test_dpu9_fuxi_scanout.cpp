@@ -34,6 +34,8 @@ struct MockDpuHw {
     bool keepCtlFlushPending = false;
     uint32_t ubwcDataW1cCount = 0u;
     uint32_t ubwcMetaW1cCount = 0u;
+    int *assertDsiLockDepth = nullptr;
+    uint32_t lockedKickoffs = 0u;
 
     uint32_t rdMdss(uint32_t off) const {
         assert(off < mdss.size() * 4u && (off & 3u) == 0u);
@@ -52,12 +54,19 @@ struct MockDpuHw {
         const uint32_t ctlFlushOff = sm8550_dpu9::ctlBase(0u) + sm8550_dpu9::kCtlFlush;
         const uint32_t ctlStartOff = sm8550_dpu9::ctlBase(0u) + sm8550_dpu9::kCtlStart;
         if (off == ctlFlushOff) {
+            if (assertDsiLockDepth) {
+                assert(*assertDsiLockDepth == 1);
+            }
             lastCtlFlush = val;
             ++ctlFlushCalls;
             mdp[off / 4u] = keepCtlFlushPending ? val : 0u;
             return;
         }
         if (off == ctlStartOff) {
+            if (assertDsiLockDepth) {
+                assert(*assertDsiLockDepth == 1);
+                ++lockedKickoffs;
+            }
             ++ctlStartCalls;
         }
         /* W1C modeling for SSPP UBWC data (0x138) and meta (0x12c) error registers. */
@@ -445,6 +454,74 @@ void testUbwcGatingMetaErrorAnd16Slots() {
     ops->stop(ops->context);
 }
 
+struct MockDsiLock {
+    int depth = 0;
+    uint32_t lockCalls = 0u;
+    uint32_t unlockCalls = 0u;
+};
+
+void cbDsiLock(void *c) {
+    auto *l = static_cast<MockDsiLock *>(c);
+    assert(l->depth == 0);
+    ++l->depth;
+    ++l->lockCalls;
+}
+
+void cbDsiUnlock(void *c) {
+    auto *l = static_cast<MockDsiLock *>(c);
+    assert(l->depth == 1);
+    --l->depth;
+    ++l->unlockCalls;
+}
+
+void testKickoffCtl0SerializationHookAndFlushPending() {
+    MockDpuHw hw;
+    hw.seedBootState(true);
+    MockDsiLock dsiLock;
+    hw.assertDsiLockDepth = &dsiLock.depth;
+
+    const auto io = makeIo(hw);
+    qcom_dpu9_fuxi_host_reset(&io);
+    qcom_dpu9_fuxi_host_set_dsi_lock(cbDsiLock, cbDsiUnlock, &dsiLock);
+
+    const NativeDpuBackendOps *ops = qcom_dpu9_fuxi_backend_ops();
+    assert(ops->start(ops->context, 1080u, 2400u, 120u));
+    assert(dsiLock.depth == 0);
+    assert(!qcom_dpu9_fuxi_host_ctl0_flush_pending(nullptr));
+
+    /* Hold CTL_0_FLUSH pending: kickoffCtl0 must hold shared DSI lock across CTL_FLUSH + CTL_START,
+     * and ctl0_flush_pending() must report true until hardware clears CTL_0_FLUSH on TE! */
+    hw.keepCtlFlushPending = true;
+    native_dpu::LayerDesc frame = makeRgbLayer(0x10000000u, 0x80000000ull, 0, 0, 1080, 2400,
+                                               0, 0, 1080, 2400, 1080 * 4u);
+    assert(ops->presentWithBackground(ops->context, &frame, 1u, 0u, false, nullptr));
+    assert(dsiLock.depth == 0);
+    assert(hw.lockedKickoffs == 1u);
+    assert(qcom_dpu9_fuxi_host_ctl0_flush_pending(nullptr));
+
+    /* Fast-flip also serializes kickoffCtl0 under the shared DSI lock. */
+    frame.iova = 0x11000000u;
+    assert(ops->presentWithBackground(ops->context, &frame, 1u, 0u, true, nullptr));
+    assert(dsiLock.depth == 0);
+    assert(hw.lockedKickoffs == 2u);
+    assert(qcom_dpu9_fuxi_host_ctl0_flush_pending(nullptr));
+
+    /* Hardware latches CTL_0_FLUSH on TE -> ctl0_flush_pending() clears to false. */
+    hw.mdp[(sm8550_dpu9::ctlBase(0u) + sm8550_dpu9::kCtlFlush) / 4u] = 0u;
+    assert(!qcom_dpu9_fuxi_host_ctl0_flush_pending(nullptr));
+    assert(ops->pollLatched(ops->context, nullptr));
+
+    /* Blank keeps kickoffCtl0 locked and sets blanked=true so wake DCS commands are never blocked. */
+    assert(ops->blank(ops->context, true));
+    assert(dsiLock.depth == 0);
+    assert(hw.lockedKickoffs == 3u);
+    assert(!qcom_dpu9_fuxi_host_ctl0_flush_pending(nullptr));
+
+    ops->stop(ops->context);
+    assert(dsiLock.depth == 0);
+    assert(dsiLock.lockCalls == dsiLock.unlockCalls && dsiLock.lockCalls >= 5u);
+}
+
 } // namespace
 
 int main() {
@@ -454,6 +531,7 @@ int main() {
     testCsc10Fp16AndPipeTransitions();
     testScanoutBusyThreeStageHandoffAndBlank();
     testUbwcGatingMetaErrorAnd16Slots();
-    std::puts("PASS: test_dpu9_fuxi_scanout (all 10 DPU 9.0 multi-layer/REC1/EXT4/LM/QoS/CSC10/QSEED4/busy/UBWC/blank suites passed)");
+    testKickoffCtl0SerializationHookAndFlushPending();
+    std::puts("PASS: test_dpu9_fuxi_scanout (all 11 DPU 9.0 + DSI0 kickoff serialization suites passed)");
     return 0;
 }

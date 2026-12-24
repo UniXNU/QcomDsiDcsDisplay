@@ -109,6 +109,9 @@ struct MmioOps {
     void     (*vblankSuspend)(void *cookie, bool resetTe);
     void     (*vblankResume)(void *cookie);
     void     (*scanoutReleased)(void *cookie);
+    void    *dsiLockCookie;
+    void     (*dsiLock)(void *cookie);
+    void     (*dsiUnlock)(void *cookie);
 };
 
 #ifndef QCOM_DPU9_FUXI_HOST_TEST
@@ -170,6 +173,8 @@ void     kVblankResume(void *) { qcom_dpu9_cmd_vblank_kernel_resume(); }
 void     kScanoutReleased(void *) {
     if (&native_dpu_scanout_released) native_dpu_scanout_released();
 }
+void     kDsiLock(void *) { qcom_dsi_cmd_lock(); }
+void     kDsiUnlock(void *) { qcom_dsi_cmd_unlock(); }
 
 uint32_t kFdtHbb(void *) {
     static const char *const kPaths[] = {
@@ -698,7 +703,22 @@ static void programPipeRec1(FuxiDpu9State &st, const sm8550_dpu9::rm::Assign &a,
     st.io.wrMdp(st.io.cookie, base + kSsppMultirectOp, mrCtl);
 }
 
+static bool ctl0FlushPending(void *cookie) {
+    auto *st = static_cast<const FuxiDpu9State *>(cookie ? cookie : &gFuxiDpu9);
+    if (!st || !__atomic_load_n(&st->started, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&st->blanked, __ATOMIC_ACQUIRE) || !st->io.rdMdp) {
+        return false;
+    }
+    const uint32_t mask = __atomic_load_n(&st->pendingFlushMask, __ATOMIC_ACQUIRE);
+    if (!mask) {
+        return false;
+    }
+    const uint32_t pending = st->io.rdMdp(st->io.cookie, sm8550_dpu9::ctlBase(0u) + sm8550_dpu9::kCtlFlush);
+    return (pending & mask) != 0u;
+}
+
 static void kickoffCtl0(FuxiDpu9State &st, uint32_t flushMask) {
+    if (st.io.dsiLock) st.io.dsiLock(st.io.dsiLockCookie);
     const uint32_t ctl = sm8550_dpu9::ctlBase(0u);
     st.io.barrier(st.io.cookie);
     st.io.wrMdp(st.io.cookie, ctl + sm8550_dpu9::kCtlFlush, flushMask);
@@ -707,7 +727,8 @@ static void kickoffCtl0(FuxiDpu9State &st, uint32_t flushMask) {
         st.io.wrMdp(st.io.cookie, ctl + sm8550_dpu9::kCtlStart, 1u);
         st.io.barrier(st.io.cookie);
     }
-    st.pendingFlushMask = flushMask;
+    __atomic_store_n(&st.pendingFlushMask, flushMask, __ATOMIC_RELEASE);
+    if (st.io.dsiUnlock) st.io.dsiUnlock(st.io.dsiLockCookie);
 }
 
 static void cleanupRemovedPipes(FuxiDpu9State &st, uint32_t newPipeMask, uint32_t newMrMask,
@@ -785,7 +806,7 @@ static bool fuxiDpu9Start(void *ctx, uint32_t width, uint32_t height, uint32_t h
     if (!st->io.rdMdp) {
         if (!gKernelMmio.mapAll()) return false;
         st->io = {&gKernelMmio, kRdMdss, kWrMdss, kRdMdp, kWrMdp, kNowAbs, kFdtHbb, kBarrier,
-                  kVblankSuspend, kVblankResume, kScanoutReleased};
+                  kVblankSuspend, kVblankResume, kScanoutReleased, nullptr, kDsiLock, kDsiUnlock};
     }
 #else
     if (!st->io.rdMdp) return false;
@@ -873,10 +894,17 @@ static bool fuxiDpu9Start(void *ctx, uint32_t width, uint32_t height, uint32_t h
     }
 #endif
 
-    st->started = true;
-    st->blanked = false;
+    if (st->io.dsiLock) st->io.dsiLock(st->io.dsiLockCookie);
+    __atomic_store_n(&st->started, true, __ATOMIC_RELEASE);
+    __atomic_store_n(&st->blanked, false, __ATOMIC_RELEASE);
     st->hasLayout = false;
-    st->pendingFlushMask = 0u;
+    __atomic_store_n(&st->pendingFlushMask, 0u, __ATOMIC_RELEASE);
+    if (st->io.dsiUnlock) st->io.dsiUnlock(st->io.dsiLockCookie);
+#ifndef QCOM_DPU9_FUXI_HOST_TEST
+    if (qcom_dsi_cmd_dma_t *dma = qcom_dsi0_kernel_dma()) {
+        qcom_dsi_cmd_dma_set_busy_hook(dma, ctl0FlushPending, st);
+    }
+#endif
     fuxiSyncUbwcDiag();
     return true;
 }
@@ -884,7 +912,16 @@ static bool fuxiDpu9Start(void *ctx, uint32_t width, uint32_t height, uint32_t h
 static void fuxiDpu9Stop(void *ctx) {
     auto *st = static_cast<FuxiDpu9State *>(ctx);
     if (!st) return;
-    st->started = false;
+#ifndef QCOM_DPU9_FUXI_HOST_TEST
+    if (qcom_dsi_cmd_dma_t *dma = qcom_dsi0_kernel_dma()) {
+        qcom_dsi_cmd_dma_set_busy_hook(dma, nullptr, nullptr);
+    }
+#endif
+    auto unlockFn = st->io.dsiUnlock;
+    void *unlockCookie = st->io.dsiLockCookie;
+    if (st->io.dsiLock) st->io.dsiLock(st->io.dsiLockCookie);
+    __atomic_store_n(&st->started, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&st->blanked, false, __ATOMIC_RELEASE);
     st->hasLayout = false;
     st->ubwcReady = false;
     st->lmBlendInited = false;
@@ -895,16 +932,17 @@ static void fuxiDpu9Stop(void *ctx) {
     st->usedPipeMask = 0u;
     st->usedMrMask = 0u;
     st->initedPipeMask = 0u;
-    st->pendingFlushMask = 0u;
-    if (clearAllScanoutBusy(*st)) {
-        notifyScanoutReleased(*st);
-    }
+    __atomic_store_n(&st->pendingFlushMask, 0u, __ATOMIC_RELEASE);
 #ifndef QCOM_DPU9_FUXI_HOST_TEST
     if (st->io.cookie == &gKernelMmio) {
         gKernelMmio.unmapAll();
         st->io = {};
     }
 #endif
+    if (unlockFn) unlockFn(unlockCookie);
+    if (clearAllScanoutBusy(*st)) {
+        notifyScanoutReleased(*st);
+    }
 }
 
 static bool fuxiDpu9CanScanout(void *ctx, const native_dpu::LayerDesc *layers, uint32_t layerCount) {
@@ -948,7 +986,7 @@ static bool fuxiDpu9PresentWithBackground(void *ctx, const native_dpu::LayerDesc
         st->usedMrMask = 0u;
         st->lastPlan = emptyPlan;
         st->hasLayout = false;
-        st->blanked = ((background & 0x00ffffffu) == 0u);
+        __atomic_store_n(&st->blanked, ((background & 0x00ffffffu) == 0u), __ATOMIC_RELEASE);
         st->stagedKeyCount = 0u;
         for (unsigned i = 0; i < native_dpu::kMaxLayers; ++i) {
             __atomic_store_n(&st->armedKeys[i], 0ull, __ATOMIC_RELEASE);
@@ -1007,7 +1045,7 @@ static bool fuxiDpu9PresentWithBackground(void *ctx, const native_dpu::LayerDesc
         st->lastPlan = plan;
         st->lastLayout = nextLayout;
         st->hasLayout = true;
-        st->blanked = false;
+        __atomic_store_n(&st->blanked, false, __ATOMIC_RELEASE);
         ++st->fullPrograms;
     }
 
@@ -1076,12 +1114,12 @@ static bool fuxiDpu9Blank(void *ctx, bool blankOn) {
         st->usedMrMask = 0u;
         st->lastPlan = emptyPlan;
         st->hasLayout = false;
-        st->blanked = true;
+        __atomic_store_n(&st->blanked, true, __ATOMIC_RELEASE);
         if (clearAllScanoutBusy(*st)) {
             notifyScanoutReleased(*st);
         }
     } else {
-        st->blanked = false;
+        __atomic_store_n(&st->blanked, false, __ATOMIC_RELEASE);
         st->hasLayout = false;
         if (st->io.vblankResume) {
             st->io.vblankResume(st->io.cookie);
@@ -1094,9 +1132,9 @@ static bool fuxiDpu9PollLatched(void *ctx, uint64_t *outConfirmAbs) {
     auto *st = static_cast<FuxiDpu9State *>(ctx);
     if (!st || !st->started) return false;
     const uint32_t pending = st->io.rdMdp(st->io.cookie, sm8550_dpu9::ctlBase(0u) + sm8550_dpu9::kCtlFlush);
-    if ((pending & st->pendingFlushMask) != 0u) return false;
+    if ((pending & __atomic_load_n(&st->pendingFlushMask, __ATOMIC_ACQUIRE)) != 0u) return false;
 
-    st->pendingFlushMask = 0u;
+    __atomic_store_n(&st->pendingFlushMask, 0u, __ATOMIC_RELEASE);
     for (uint32_t i = 0; i < st->stagedKeyCount; ++i) st->liveKeys[i] = st->stagedKeys[i];
     st->liveKeyCount = st->stagedKeyCount;
 
@@ -1492,8 +1530,23 @@ void qcom_dpu9_fuxi_host_reset(const qcom_dpu9_fuxi_host_io_t *io) {
             io->vblank_suspend,
             io->vblank_resume,
             io->scanout_released,
+            nullptr,
+            nullptr,
+            nullptr,
         };
     }
+}
+
+void qcom_dpu9_fuxi_host_set_dsi_lock(void (*lock_fn)(void *cookie),
+                                      void (*unlock_fn)(void *cookie),
+                                      void *cookie) {
+    gFuxiDpu9.io.dsiLockCookie = cookie;
+    gFuxiDpu9.io.dsiLock = lock_fn;
+    gFuxiDpu9.io.dsiUnlock = unlock_fn;
+}
+
+bool qcom_dpu9_fuxi_host_ctl0_flush_pending(void *cookie) {
+    return ctl0FlushPending(cookie);
 }
 
 void qcom_dpu9_fuxi_host_exercise_rec1_and_ext4(uint32_t rec0_iova, uint32_t rec0_stride,

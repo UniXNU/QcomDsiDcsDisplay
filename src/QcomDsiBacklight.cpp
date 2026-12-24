@@ -96,6 +96,14 @@ int sendDbv(uint32_t dbv) {
     qcom_samsung_e6_panel_t *panel = qcom_e6_kernel_panel();
     if (!panel) return QCOM_DSI_ERR_INVALID_ARG;
     const int rc = qcom_e6_set_dbv(panel, dbv);
+    if (panel->dma) {
+        if ((int32_t)panel->dma->stats.max_tx_us > native_backlight_stats[10]) {
+            native_backlight_stats[10] = (int32_t)panel->dma->stats.max_tx_us;
+        }
+        native_backlight_stats[11] = (int32_t)panel->dma->stats.error_clears;
+        native_backlight_stats[12] = (int32_t)panel->dma->stats.deferred_resets;
+        native_backlight_stats[13] = (int32_t)panel->dma->stats.last_err_sources;
+    }
     if (rc != QCOM_DSI_OK) {
         native_backlight_stats[8] = native_backlight_stats[8] + 1;
         native_backlight_stats[9] = rc;
@@ -108,9 +116,6 @@ int sendDbv(uint32_t dbv) {
     }
     native_backlight_stats[7] = native_backlight_stats[7] + 1;
     native_backlight_stats[2] = (int32_t)dbv;
-    if (panel->dma && (int32_t)panel->dma->stats.max_tx_us > native_backlight_stats[10]) {
-        native_backlight_stats[10] = (int32_t)panel->dma->stats.max_tx_us;
-    }
     return 0;
 }
 

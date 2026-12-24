@@ -20,13 +20,19 @@ extern "C" {
 #define QCOM_DSI_REG_HW_VERSION         0x000u
 #define QCOM_DSI_REG_CTRL               0x004u
 #define QCOM_DSI_REG_STATUS0            0x008u
+#define QCOM_DSI_REG_FIFO_STATUS        0x00cu
 #define QCOM_DSI_REG_CMD_DMA_CTRL       0x03cu
 #define QCOM_DSI_REG_DMA_BASE           0x048u
 #define QCOM_DSI_REG_DMA_LEN            0x04cu
+#define QCOM_DSI_REG_ACK_ERR_STATUS     0x068u
 #define QCOM_DSI_REG_TRIG_DMA           0x090u
+#define QCOM_DSI_REG_DLN0_PHY_ERR       0x0b4u
+#define QCOM_DSI_REG_TIMEOUT_STATUS     0x0c0u
+#define QCOM_DSI_REG_ERR_INT_MASK0      0x10cu
 #define QCOM_DSI_REG_INTR_CTRL          0x110u
 #define QCOM_DSI_REG_SOFT_RESET         0x118u
 #define QCOM_DSI_REG_CLK_CTRL           0x11cu
+#define QCOM_DSI_REG_CLK_STATUS         0x120u
 #define QCOM_DSI_REG_TPG_CTRL           0x15cu
 #define QCOM_DSI_REG_TPG_FIFO           0x17cu
 #define QCOM_DSI_REG_TPG_FIFO_RESET     0x1ecu
@@ -38,12 +44,27 @@ extern "C" {
 #define QCOM_DSI_CTRL_CMD_MODE_EN       (1u << 2)
 #define QCOM_DSI_CTRL_CMD_READY_MASK    (QCOM_DSI_CTRL_ENABLE | QCOM_DSI_CTRL_CMD_MODE_EN)
 
-/* DSI_STATUS0 bits */
+/* DSI_STATUS0 bits (bit 31 INTERLEAVE_OP_CONTENTION is W1C). */
 #define QCOM_DSI_STATUS0_CMD_BUSY       (1u << 0)
 #define QCOM_DSI_STATUS0_DMA_BUSY       (1u << 1)
 #define QCOM_DSI_STATUS0_MDP_BUSY       (1u << 2)
 #define QCOM_DSI_STATUS0_VID_BUSY       (1u << 3)
 #define QCOM_DSI_STATUS0_DSI_BUSY       (1u << 4)
+#define QCOM_DSI_STATUS0_INTERLEAVE_ERR (1u << 31)
+
+/* Underlying DSI0 W1C error status masks (SM8550 dsi.xml / dsi_ctrl_hw_cmn.c). */
+#define QCOM_DSI_FIFO_ERR_MASK          0xcccc0789u
+#define QCOM_DSI_DLN0_PHY_ERR_MASK      0x00011111u
+#define QCOM_DSI_TIMEOUT_ERR_MASK       0x11111111u
+#define QCOM_DSI_CLK_STATUS_PLL_UNLOCK  (1u << 16)
+
+/* Diagnostic bitmask recorded in stats.last_err_sources when clearing BIT 24. */
+#define QCOM_DSI_ERR_SRC_INTERLEAVE     (1u << 0)
+#define QCOM_DSI_ERR_SRC_FIFO           (1u << 1)
+#define QCOM_DSI_ERR_SRC_ACK            (1u << 2)
+#define QCOM_DSI_ERR_SRC_PHY            (1u << 3)
+#define QCOM_DSI_ERR_SRC_TIMEOUT        (1u << 4)
+#define QCOM_DSI_ERR_SRC_PLL_UNLOCK     (1u << 5)
 
 /* DSI_CMD_DMA_CTRL bits */
 #define QCOM_DSI_CMD_DMA_LOW_POWER      (1u << 26)
@@ -51,10 +72,38 @@ extern "C" {
 #define QCOM_DSI_CMD_DMA_BROADCAST_EN   (1u << 31)
 #define QCOM_DSI_CMD_DMA_PRESERVE_MASK  0x2bffffffu
 
-/* DSI_INTR_CTRL bits (status bits are W1C; mask bits must be preserved). */
+/* DSI_INTR_CTRL (0x110) bits (even bits = W1C status; odd bits = GIC SPI 83 IRQ enable masks). */
 #define QCOM_DSI_INT_CMD_DMA_DONE       (1u << 0)
+#define QCOM_DSI_INT_CMD_DMA_DONE_MASK  (1u << 1)
+#define QCOM_DSI_INT_CMD_MDP_DONE       (1u << 8)
+#define QCOM_DSI_INT_CMD_MDP_DONE_MASK  (1u << 9)
+#define QCOM_DSI_INT_CMD_STR0_DONE      (1u << 10)
+#define QCOM_DSI_INT_CMD_STR0_DONE_MASK (1u << 11)
+#define QCOM_DSI_INT_CMD_STR1_DONE      (1u << 12)
+#define QCOM_DSI_INT_CMD_STR1_DONE_MASK (1u << 13)
+#define QCOM_DSI_INT_CMD_STR2_DONE      (1u << 14)
+#define QCOM_DSI_INT_CMD_STR2_DONE_MASK (1u << 15)
+#define QCOM_DSI_INT_VIDEO_DONE         (1u << 16)
+#define QCOM_DSI_INT_VIDEO_DONE_MASK    (1u << 17)
+#define QCOM_DSI_INT_BTA_DONE           (1u << 20)
+#define QCOM_DSI_INT_BTA_DONE_MASK      (1u << 21)
 #define QCOM_DSI_INT_ERROR              (1u << 24)
+#define QCOM_DSI_INT_ERROR_MASK         (1u << 25)
+#define QCOM_DSI_INT_DYN_REFRESH_DONE   (1u << 28)
+#define QCOM_DSI_INT_DYN_REFRESH_MASK   (1u << 29)
+#define QCOM_DSI_INT_DESKEW_DONE        (1u << 30)
+#define QCOM_DSI_INT_DESKEW_DONE_MASK   (1u << 31)
 #define QCOM_DSI_INT_STATUS_BITS        0x55115501u
+#define QCOM_DSI_INT_ENABLE_MASK_BITS   (QCOM_DSI_INT_CMD_DMA_DONE_MASK | \
+                                         QCOM_DSI_INT_CMD_MDP_DONE_MASK | \
+                                         QCOM_DSI_INT_CMD_STR0_DONE_MASK | \
+                                         QCOM_DSI_INT_CMD_STR1_DONE_MASK | \
+                                         QCOM_DSI_INT_CMD_STR2_DONE_MASK | \
+                                         QCOM_DSI_INT_VIDEO_DONE_MASK | \
+                                         QCOM_DSI_INT_BTA_DONE_MASK | \
+                                         QCOM_DSI_INT_ERROR_MASK | \
+                                         QCOM_DSI_INT_DYN_REFRESH_MASK | \
+                                         QCOM_DSI_INT_DESKEW_DONE_MASK)
 
 /* DSI_TPG_CTRL value enabling Command-DMA TPG FIFO push mode. */
 #define QCOM_DSI_TPG_CTRL_CMD_FIFO      0x00030006u
@@ -71,6 +120,8 @@ extern "C" {
 #define QCOM_DSI_MAX_TPG_WORDS          16u
 #define QCOM_DSI_DEFAULT_TIMEOUT_US     50000u
 #define QCOM_DSI_MDP_QUIESCE_US         8500u
+#define QCOM_DSI_KICKOFF_QUIESCE_US     17000u
+#define QCOM_DSI_SPIN_BUDGET_US         200u
 
 typedef enum {
     QCOM_DSI_TX_HS = 0,
@@ -107,11 +158,17 @@ typedef struct {
     void (*unlock)(void *cookie);
 } qcom_dsi_io_ops_t;
 
+typedef bool (*qcom_dsi_busy_fn_t)(void *cookie);
+
 typedef struct {
     uint64_t tx_ok;
     uint64_t tx_fail;
     uint32_t max_tx_us;
     int32_t last_err;
+    uint32_t error_clears;
+    uint32_t deferred_resets;
+    uint32_t last_err_sources;
+    uint32_t last_err_mask0;
 } qcom_dsi_cmd_dma_stats_t;
 
 typedef struct {
@@ -120,6 +177,12 @@ typedef struct {
     uint8_t virtual_channel;
     bool initialized;
     qcom_dsi_cmd_dma_stats_t stats;
+    qcom_dsi_busy_fn_t is_kickoff_pending;
+    void *busy_cookie;
+    bool pending_restore;
+    uint32_t saved_dma;
+    uint32_t saved_sched;
+    uint32_t saved_len;
 } qcom_dsi_cmd_dma_t;
 
 /* Page-safe MMIO range alignment helper (supports both 4 KiB and 16 KiB CPU pages). */
@@ -148,6 +211,17 @@ static inline bool qcom_dsi_page_align(
 }
 
 void qcom_dsi_cmd_dma_init(qcom_dsi_cmd_dma_t *dma, const qcom_dsi_io_ops_t *io);
+
+/* Mask all polled-only DSI0 IRQ enable bits in DSI_INTR_CTRL (0x110) and W1C stale status
+ * so DSI0 never asserts unhandled MDSS_HW_INTR_STATUS bit 4 on shared GIC SPI 83. */
+void qcom_dsi_cmd_dma_mask_irqs(qcom_dsi_cmd_dma_t *dma);
+
+/* Register an optional DPU CMD-mode kickoff-pending predicate checked under the DSI0 lock
+ * before touching TPG/CMD-DMA registers. */
+void qcom_dsi_cmd_dma_set_busy_hook(
+    qcom_dsi_cmd_dma_t *dma,
+    qcom_dsi_busy_fn_t is_kickoff_pending,
+    void *cookie);
 
 /* Pack a 4-byte MIPI DSI short write (DT 0x05 or 0x15) into MSM DMA wire format. */
 int qcom_dsi_pack_short(
@@ -202,9 +276,12 @@ int qcom_dsi_cmd_dma_tx_batch(
     size_t count,
     qcom_dsi_tx_mode_t mode);
 
-/* Kernel-mode default DSI0 MMIO singleton (16 KiB page-safe mapping). */
+/* Kernel-mode default DSI0 MMIO singleton (16 KiB page-safe mapping) and shared
+ * serialization lock coordinating DPU9 CMD-mode CTL_0 kickoffs with DSI0 CMD-DMA. */
 #if defined(KERNEL) || defined(XNU_KERNEL_PRIVATE)
 qcom_dsi_cmd_dma_t *qcom_dsi0_kernel_dma(void);
+void qcom_dsi_cmd_lock(void);
+void qcom_dsi_cmd_unlock(void);
 #endif
 
 #ifdef __cplusplus
