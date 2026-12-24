@@ -272,18 +272,35 @@ int qcom_dsi_pack_dcs(
     return QCOM_DSI_ERR_INVALID_ARG;
 }
 
-static bool dsi_wait_mdp_idle_locked(const qcom_dsi_cmd_dma_t *dma, uint32_t budget_us)
+static bool dsi_wait_mdp_idle_locked(qcom_dsi_cmd_dma_t *dma, uint32_t budget_us)
 {
     uint32_t waited_us = 0u;
-    while ((dsi_rd(dma, QCOM_DSI_REG_STATUS0) & QCOM_DSI_STATUS0_MDP_BUSY) != 0u) {
+    uint32_t st0 = dsi_rd(dma, QCOM_DSI_REG_STATUS0);
+    while ((st0 & QCOM_DSI_STATUS0_MDP_BUSY) != 0u) {
         if (waited_us >= budget_us) {
+            dma->stats.last_status0 = st0;
+            if (waited_us > dma->stats.max_mdp_wait_us) {
+                dma->stats.max_mdp_wait_us = waited_us;
+            }
             return false;
         }
-        const uint32_t step = (waited_us < QCOM_DSI_SPIN_BUDGET_US) ? 10u : 1000u;
+        uint32_t step;
+        if (waited_us < QCOM_DSI_SPIN_BUDGET_US) {
+            step = 10u;
+        } else if (waited_us < QCOM_DSI_MDP_FINE_POLL_US) {
+            step = QCOM_DSI_MDP_FINE_STEP_US;
+        } else {
+            step = 1000u;
+        }
         const uint32_t rem = budget_us - waited_us;
         const uint32_t dt = (step < rem) ? step : rem;
         dsi_delay(dma, dt);
         waited_us += dt;
+        st0 = dsi_rd(dma, QCOM_DSI_REG_STATUS0);
+    }
+    dma->stats.last_status0 = st0;
+    if (waited_us > dma->stats.max_mdp_wait_us) {
+        dma->stats.max_mdp_wait_us = waited_us;
     }
     return true;
 }
@@ -347,7 +364,11 @@ static int tx_words_locked(
         dma->pending_restore = false;
     }
 
-    if ((dsi_rd(dma, QCOM_DSI_REG_STATUS0) & QCOM_DSI_STATUS0_DMA_BUSY) != 0u) {
+    const uint32_t st0 = dsi_rd(dma, QCOM_DSI_REG_STATUS0);
+    dma->stats.last_status0 = st0;
+    if ((st0 & QCOM_DSI_STATUS0_DMA_BUSY) != 0u) {
+        dma->stats.tx_fail += 1u;
+        dma->stats.last_err = QCOM_DSI_ERR_DMA_BUSY;
         return QCOM_DSI_ERR_DMA_BUSY;
     }
     if (dsi_rd(dma, QCOM_DSI_REG_TPG_CTRL) != 0u) {
@@ -583,7 +604,9 @@ static void k_dsi0_delay_us(void *cookie, uint32_t us)
     (void)cookie;
     if (us >= 1000u) {
         IOSleep(us / 1000u);
-    } else {
+        us %= 1000u;
+    }
+    if (us > 0u) {
         IODelay(us);
     }
 }

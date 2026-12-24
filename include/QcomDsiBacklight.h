@@ -20,9 +20,20 @@ extern "C" {
 /* Pace fade steps at 16 ms (~60 Hz, integer divisor of 120 Hz) to cut DCS 0x51 traffic
  * in half and eliminate the 125 Hz vs 120 Hz beat against DPU9 CMD-mode bursts. */
 #define QCOM_DSI_BL_FADE_STEP_MS        16u
+/* Fast retry interval for transient panel wake/sleep/DBV recovery on the workloop. */
+#define QCOM_DSI_BL_WAKE_RETRY_MS       50u
 
 /* Fixed-point Q16.16 nits -> 12-bit DBV mapping using the Samsung E6 perceptual curve. */
 uint32_t qcom_dsi_backlight_dbv_for_nits(int32_t nits_q16, uint32_t max_dbv);
+
+/* Returns true if a target DBV should update remembered lit brightness (gLastLit).
+ * Prevents CoreBrightness pre-sleep ramp-down to kMinDbv (4) from clobbering wake DBV
+ * while still honoring an explicit user fuxi-slider minimum selection. */
+bool qcom_dsi_backlight_should_record_lit(uint32_t goal, bool slider_authoritative);
+
+/* Computes the base DBV to restore on display wake, falling back to QCOM_E6_BL_DEFAULT_DBV
+ * when last_lit was never set above kMinDbv by an authoritative user slider. */
+uint32_t qcom_dsi_backlight_wake_dbv(uint32_t last_lit, bool slider_authoritative, uint32_t max_dbv);
 
 extern volatile int32_t native_backlight_stats[16];
 

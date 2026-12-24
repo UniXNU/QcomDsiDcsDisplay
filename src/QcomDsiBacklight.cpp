@@ -24,10 +24,34 @@ uint32_t qcom_dsi_backlight_dbv_for_nits(int32_t nits_q16, uint32_t max_dbv)
                                      (uint64_t)(max_fixed - min_fixed));
     return qcom_e6_brightness_to_dbv(norm ? norm : 1u, max_dbv);
 }
+
+bool qcom_dsi_backlight_should_record_lit(uint32_t goal, bool slider_authoritative)
+{
+    if (goal < QCOM_E6_BL_MIN_DBV) {
+        return false;
+    }
+    return slider_authoritative || (goal > QCOM_E6_BL_MIN_DBV);
+}
+
+uint32_t qcom_dsi_backlight_wake_dbv(uint32_t last_lit, bool slider_authoritative, uint32_t max_dbv)
+{
+    const uint32_t ceiling = (max_dbv >= QCOM_E6_BL_MIN_DBV && max_dbv <= QCOM_E6_BL_HBM_MAX_DBV)
+        ? max_dbv
+        : QCOM_E6_BL_EXTENDED_MAX_DBV;
+    uint32_t restore = last_lit;
+    if (restore < QCOM_E6_BL_MIN_DBV || (!slider_authoritative && restore <= QCOM_E6_BL_MIN_DBV)) {
+        restore = QCOM_E6_BL_DEFAULT_DBV;
+    }
+    if (restore > ceiling) {
+        restore = ceiling;
+    }
+    return restore;
+}
 }
 
 #if defined(KERNEL) || defined(XNU_KERNEL_PRIVATE)
 
+#include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOTimerEventSource.h>
@@ -68,9 +92,27 @@ volatile uint64_t gDisplayOnTs = 0u;
 volatile bool gSliderAuthoritative = false;
 volatile bool gReqScheduled = false;
 volatile bool gForceSend = false;
+volatile bool gWakePending = false;
+volatile bool gNeedDisplayOn = false;
+volatile bool gSleepPending = false;
 volatile uint64_t gRequest = 0u;
+volatile uint64_t gQuietUntil = 0u;
 uint32_t gLastSentDbv = 0xffffffffu;
-uint64_t gQuietUntil = 0u;
+
+void syncDmaStats(const qcom_samsung_e6_panel_t *panel) {
+    if (!panel || !panel->dma) return;
+    const qcom_dsi_cmd_dma_stats_t &s = panel->dma->stats;
+    if ((int32_t)s.max_tx_us > native_backlight_stats[10]) {
+        native_backlight_stats[10] = (int32_t)s.max_tx_us;
+    }
+    native_backlight_stats[11] = (int32_t)s.error_clears;
+    native_backlight_stats[12] = (int32_t)s.deferred_resets;
+    native_backlight_stats[13] = (int32_t)s.last_err_sources;
+    if ((int32_t)s.max_mdp_wait_us > native_backlight_stats[14]) {
+        native_backlight_stats[14] = (int32_t)s.max_mdp_wait_us;
+    }
+    native_backlight_stats[15] = (int32_t)s.last_status0;
+}
 
 uint32_t applyPolicyScale(uint32_t dbv) {
     if (dbv < kMinDbv) return dbv;
@@ -92,25 +134,19 @@ void failInit(int step, int error) {
 }
 
 int sendDbv(uint32_t dbv) {
-    if (gQuietUntil && mach_absolute_time() < gQuietUntil) return -1;
+    const uint64_t quietUntil = __atomic_load_n(&gQuietUntil, __ATOMIC_ACQUIRE);
+    if (quietUntil && mach_absolute_time() < quietUntil) return -1;
     qcom_samsung_e6_panel_t *panel = qcom_e6_kernel_panel();
     if (!panel) return QCOM_DSI_ERR_INVALID_ARG;
     const int rc = qcom_e6_set_dbv(panel, dbv);
-    if (panel->dma) {
-        if ((int32_t)panel->dma->stats.max_tx_us > native_backlight_stats[10]) {
-            native_backlight_stats[10] = (int32_t)panel->dma->stats.max_tx_us;
-        }
-        native_backlight_stats[11] = (int32_t)panel->dma->stats.error_clears;
-        native_backlight_stats[12] = (int32_t)panel->dma->stats.deferred_resets;
-        native_backlight_stats[13] = (int32_t)panel->dma->stats.last_err_sources;
-    }
+    syncDmaStats(panel);
     if (rc != QCOM_DSI_OK) {
         native_backlight_stats[8] = native_backlight_stats[8] + 1;
         native_backlight_stats[9] = rc;
         if (rc == QCOM_DSI_ERR_LINK_POST_ERR || rc == QCOM_DSI_ERR_TIMEOUT) {
             uint64_t delta = 0;
             nanoseconds_to_absolutetime(NSEC_PER_SEC, &delta);
-            gQuietUntil = mach_absolute_time() + delta;
+            __atomic_store_n(&gQuietUntil, mach_absolute_time() + delta, __ATOMIC_RELEASE);
         }
         return rc;
     }
@@ -125,24 +161,124 @@ class QcomDsiBacklight : public IOService {
     OSDeclareDefaultStructors(QcomDsiBacklight)
     IOWorkLoop *loop = nullptr;
     IOTimerEventSource *fade = nullptr, *request = nullptr, *retry = nullptr, *sleepPower = nullptr;
-    unsigned retries = 0;
+    unsigned retries = 0, wakeRetries = 0, sleepRetries = 0;
     uint32_t level = 0, from = 0, to = 0;
     uint64_t start = 0, period = 0;
 
     static uint64_t now() { return mach_absolute_time(); }
+
+    /* Serialize panel wake (DCS 0x29 + 120 Hz lock + TE ON) exclusively on the workloop.
+     * Never silently drop wake failures: retry until panel->awake && panel->locked_120hz
+     * so the display can never remain stuck in DCS 0x28 Display OFF while powered ON. */
+    bool ensurePanelAwake(uint32_t targetDbv) {
+        if (!__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE)) {
+            return false;
+        }
+        qcom_samsung_e6_panel_t *panel = qcom_e6_kernel_panel();
+        if (!panel) {
+            return false;
+        }
+        const bool needOn = __atomic_load_n(&gNeedDisplayOn, __ATOMIC_ACQUIRE) || !panel->awake;
+        const bool need120 = !panel->locked_120hz;
+        if (!needOn && !need120 && !__atomic_load_n(&gWakePending, __ATOMIC_ACQUIRE)) {
+            return true;
+        }
+
+        int rc = QCOM_DSI_OK;
+        if (needOn) {
+            if (targetDbv >= kMinDbv) {
+                panel->last_dbv = targetDbv;
+            }
+            rc = qcom_e6_standby_wake(panel);
+            syncDmaStats(panel);
+            if (panel->awake) {
+                __atomic_store_n(&gNeedDisplayOn, false, __ATOMIC_RELEASE);
+            }
+        } else if (need120) {
+            rc = qcom_e6_lock_120hz(panel);
+            if (rc == QCOM_DSI_OK && panel->dimming_enabled) {
+                (void)qcom_e6_set_dimming(panel, true);
+            }
+            syncDmaStats(panel);
+        }
+
+        if (rc != QCOM_DSI_OK || !panel->awake || !panel->locked_120hz) {
+            native_backlight_stats[8] = native_backlight_stats[8] + 1;
+            native_backlight_stats[9] = rc;
+            if (__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE)) {
+                __atomic_store_n(&gWakePending, true, __ATOMIC_RELEASE);
+                const unsigned attempt = wakeRetries++;
+                if (attempt == 0u || (attempt & 15u) == 0u) {
+                    IOLog("qcom-dsi-bl: wake recovery retry #%u rc=%d awake=%u 120hz=%u st0=0x%x\n",
+                          attempt + 1u, rc, panel->awake ? 1u : 0u, panel->locked_120hz ? 1u : 0u,
+                          panel->dma ? panel->dma->stats.last_status0 : 0u);
+                }
+                retry->setTimeoutMS(attempt < 20u ? QCOM_DSI_BL_WAKE_RETRY_MS : 200u);
+            }
+            return false;
+        }
+
+        if (wakeRetries > 0u) {
+            IOLog("qcom-dsi-bl: wake recovery succeeded after %u retries\n", wakeRetries);
+        }
+        wakeRetries = 0u;
+        __atomic_store_n(&gNeedDisplayOn, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&gWakePending, false, __ATOMIC_RELEASE);
+        gLastSentDbv = 0xffffffffu;
+        qcom_dpu9_cmd_vblank_kernel_resume();
+        return true;
+    }
+
+    bool tryPanelSleep() {
+        if (__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&gSleepPending, false, __ATOMIC_RELEASE);
+            sleepRetries = 0u;
+            return false;
+        }
+        qcom_samsung_e6_panel_t *panel = qcom_e6_kernel_panel();
+        if (!panel || !panel->awake) {
+            __atomic_store_n(&gSleepPending, false, __ATOMIC_RELEASE);
+            sleepRetries = 0u;
+            return true;
+        }
+        const int rc = qcom_e6_standby_sleep(panel, false);
+        syncDmaStats(panel);
+        if (rc != QCOM_DSI_OK) {
+            native_backlight_stats[8] = native_backlight_stats[8] + 1;
+            native_backlight_stats[9] = rc;
+            if (!__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE) && sleepRetries++ < 20u) {
+                retry->setTimeoutMS(QCOM_DSI_BL_WAKE_RETRY_MS);
+            } else {
+                __atomic_store_n(&gSleepPending, false, __ATOMIC_RELEASE);
+                sleepRetries = 0u;
+            }
+            return false;
+        }
+        __atomic_store_n(&gSleepPending, false, __ATOMIC_RELEASE);
+        sleepRetries = 0u;
+        retry->cancelTimeout();
+        return true;
+    }
 
     void applyDbv(uint32_t value) {
         const bool powered = __atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE);
         const uint32_t clamped = (!value && !powered) ? 0u
             : (value < kMinDbv ? kMinDbv : value > kMaxDbv ? kMaxDbv : value);
         const bool force = __atomic_exchange_n(&gForceSend, false, __ATOMIC_ACQ_REL);
-        if (!force && clamped == gLastSentDbv) {
+        if (force) {
+            gLastSentDbv = 0xffffffffu;
+        }
+        if (powered && !ensurePanelAwake(clamped)) {
+            return;
+        }
+        if (clamped == gLastSentDbv) {
             retries = 0;
             retry->cancelTimeout();
             return;
         }
         if (sendDbv(clamped) != 0) {
-            if (retries++ < 50u) retry->setTimeoutMS(200);
+            const uint32_t delayMs = (retries < 20u) ? QCOM_DSI_BL_WAKE_RETRY_MS : 200u;
+            if (retries++ < 50u) retry->setTimeoutMS(delayMs);
         } else {
             gLastSentDbv = clamped;
             retries = 0;
@@ -151,7 +287,16 @@ class QcomDsiBacklight : public IOService {
     }
 
     static void retryFired(OSObject *owner, IOTimerEventSource *) {
-        if (auto *self = static_cast<QcomDsiBacklight *>(owner)) self->applyDbv(self->level);
+        auto *self = static_cast<QcomDsiBacklight *>(owner);
+        if (!self) return;
+        if (!__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE) &&
+            __atomic_load_n(&gSleepPending, __ATOMIC_ACQUIRE)) {
+            if (self->tryPanelSleep()) {
+                self->applyDbv(0u);
+            }
+            return;
+        }
+        self->applyDbv(self->level);
     }
 
     static void fadeStep(OSObject *owner, IOTimerEventSource *sender) {
@@ -163,19 +308,27 @@ class QcomDsiBacklight : public IOService {
             next = (uint32_t)((int64_t)self->from +
                               ((int64_t)self->to - (int64_t)self->from) * (int64_t)elapsed / (int64_t)self->period);
         }
-        if (next != self->level || __atomic_load_n(&gForceSend, __ATOMIC_ACQUIRE)) {
+        const bool powered = __atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE);
+        if (next == 0u && !powered && next == self->to) {
+            self->level = 0u;
+            self->retries = 0u;
+            __atomic_store_n(&gSleepPending, true, __ATOMIC_RELEASE);
+            self->sleepRetries = 0u;
+            if (self->tryPanelSleep()) {
+                /* Panel is now asleep (DCS 0x28): emit DBV 0x000 without clobbering panel->last_dbv. */
+                self->applyDbv(0u);
+            }
+            return;
+        }
+        if (next != self->level ||
+            __atomic_load_n(&gForceSend, __ATOMIC_ACQUIRE) ||
+            (powered && __atomic_load_n(&gWakePending, __ATOMIC_ACQUIRE))) {
             self->level = next;
             self->retries = 0;
             self->applyDbv(next);
         }
         if (next != self->to) {
             sender->setTimeoutMS(QCOM_DSI_BL_FADE_STEP_MS);
-        } else if (next == 0u && !__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE)) {
-            if (qcom_samsung_e6_panel_t *panel = qcom_e6_kernel_panel()) {
-                if (panel->awake) {
-                    (void)qcom_e6_standby_sleep(panel, false);
-                }
-            }
         }
     }
 
@@ -325,12 +478,23 @@ public:
         __atomic_store_n(&gInstance, this, __ATOMIC_RELEASE);
         registerService();
         native_backlight_stats[0] = impersonated ? 4 : 3;
+        if (qcom_samsung_e6_panel_t *panel = qcom_e6_kernel_panel()) {
+            if (!panel->awake || !panel->locked_120hz) {
+                if (!panel->awake) {
+                    __atomic_store_n(&gNeedDisplayOn, true, __ATOMIC_RELEASE);
+                }
+                __atomic_store_n(&gWakePending, true, __ATOMIC_RELEASE);
+                retry->setTimeoutMS(QCOM_DSI_BL_WAKE_RETRY_MS);
+            }
+        }
         return true;
     }
 
     void onDisplayPower(bool on) {
         const bool wasOn = __atomic_exchange_n(&gDisplayPowered, on, __ATOMIC_ACQ_REL);
         if (on) {
+            __atomic_store_n(&gSleepPending, false, __ATOMIC_RELEASE);
+            __atomic_store_n(&gQuietUntil, 0ull, __ATOMIC_RELEASE);
             if (sleepPower) sleepPower->cancelTimeout();
             if (fade) fade->cancelTimeout();
             if (retry) retry->cancelTimeout();
@@ -341,17 +505,22 @@ public:
             if (&fuxi_gpu_display_power) fuxi_gpu_display_power(true);
             if (&fuxi_wifi_display_power) fuxi_wifi_display_power(true);
 
-            /* Unconditionally wake panel & re-lock 120 Hz + TE ON on display power ON. */
-            if (qcom_samsung_e6_panel_t *panel = qcom_e6_kernel_panel()) {
-                if (!wasOn || !panel->awake) {
-                    (void)qcom_e6_standby_wake(panel);
-                } else {
-                    (void)qcom_e6_lock_120hz(panel);
-                }
+            /* Schedule panel wake (DCS 0x29 + 120 Hz + TE ON) on the workloop with retry
+             * whenever transitioning from OFF or panel state is incomplete. */
+            qcom_samsung_e6_panel_t *panel = qcom_e6_kernel_panel();
+            if (!wasOn || !panel || !__atomic_load_n(&panel->awake, __ATOMIC_ACQUIRE)) {
+                __atomic_store_n(&gNeedDisplayOn, true, __ATOMIC_RELEASE);
+                __atomic_store_n(&gWakePending, true, __ATOMIC_RELEASE);
+            } else if (!__atomic_load_n(&panel->locked_120hz, __ATOMIC_ACQUIRE)) {
+                __atomic_store_n(&gWakePending, true, __ATOMIC_RELEASE);
             }
             qcom_dpu9_cmd_vblank_kernel_resume();
 
-            uint32_t restore = applyPolicyScale(__atomic_load_n(&gLastLit, __ATOMIC_ACQUIRE));
+            const uint32_t wakeBase = qcom_dsi_backlight_wake_dbv(
+                __atomic_load_n(&gLastLit, __ATOMIC_ACQUIRE),
+                __atomic_load_n(&gSliderAuthoritative, __ATOMIC_ACQUIRE),
+                kMaxDbv);
+            uint32_t restore = applyPolicyScale(wakeBase);
             if (restore < kMinDbv) restore = QCOM_E6_BL_DEFAULT_DBV;
             if (!wasOn || !__atomic_load_n(&gDisplayOnTs, __ATOMIC_ACQUIRE)) {
                 const uint64_t wakeTs = mach_continuous_time();
@@ -364,6 +533,8 @@ public:
             __atomic_store_n(&gReqScheduled, true, __ATOMIC_RELEASE);
             request->setTimeoutUS(1);
         } else {
+            __atomic_store_n(&gNeedDisplayOn, false, __ATOMIC_RELEASE);
+            __atomic_store_n(&gWakePending, false, __ATOMIC_RELEASE);
             if (&fuxi_touch_display_power) fuxi_touch_display_power(false);
             if (&fuxi_sensors_display_power) fuxi_sensors_display_power(0);
             if (&fuxi_gnss_display_power) fuxi_gnss_display_power(false);
@@ -384,14 +555,18 @@ public:
 
     void requestDbvTarget(uint32_t goal, uint32_t fadeMs, bool forceSend) {
         const bool powered = __atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE);
+        const bool sliderAuth = __atomic_load_n(&gSliderAuthoritative, __ATOMIC_ACQUIRE);
         if (goal == 0u && powered) {
-            uint32_t keep = applyPolicyScale(__atomic_load_n(&gLastLit, __ATOMIC_ACQUIRE));
+            uint32_t keep = applyPolicyScale(qcom_dsi_backlight_wake_dbv(
+                __atomic_load_n(&gLastLit, __ATOMIC_ACQUIRE), sliderAuth, kMaxDbv));
             if (keep < kMinDbv) keep = QCOM_E6_BL_DEFAULT_DBV;
             publish(keep);
             return;
         }
         native_backlight_stats[1] = native_backlight_stats[1] + 1;
-        if (goal) __atomic_store_n(&gLastLit, goal, __ATOMIC_RELEASE);
+        if (qcom_dsi_backlight_should_record_lit(goal, sliderAuth)) {
+            __atomic_store_n(&gLastLit, goal, __ATOMIC_RELEASE);
+        }
         const uint32_t effective = goal ? applyPolicyScale(goal) : 0u;
         if (forceSend) __atomic_store_n(&gForceSend, true, __ATOMIC_RELEASE);
         __atomic_store_n(&gRequest, (1ull << 63) | ((uint64_t)effective << 16) | (fadeMs & 0xffffu), __ATOMIC_RELEASE);
@@ -403,8 +578,10 @@ public:
 
     void refreshPolicy() {
         if (!__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE)) return;
-        uint32_t base = __atomic_load_n(&gLastLit, __ATOMIC_ACQUIRE);
-        if (base < kMinDbv) base = QCOM_E6_BL_DEFAULT_DBV;
+        const uint32_t base = qcom_dsi_backlight_wake_dbv(
+            __atomic_load_n(&gLastLit, __ATOMIC_ACQUIRE),
+            __atomic_load_n(&gSliderAuthoritative, __ATOMIC_ACQUIRE),
+            kMaxDbv);
         const uint32_t effective = applyPolicyScale(base);
         __atomic_store_n(&gForceSend, true, __ATOMIC_RELEASE);
         __atomic_store_n(&gRequest, (1ull << 63) | ((uint64_t)effective << 16), __ATOMIC_RELEASE);
@@ -443,8 +620,10 @@ public:
             if (!__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE)) return kIOReturnSuccess;
             uint32_t factor = dim->unsigned32BitValue();
             if (factor > 65535u) factor = 65535u;
-            uint32_t base = __atomic_load_n(&gLastLit, __ATOMIC_ACQUIRE);
-            if (base < kMinDbv) base = QCOM_E6_BL_DEFAULT_DBV;
+            const uint32_t base = qcom_dsi_backlight_wake_dbv(
+                __atomic_load_n(&gLastLit, __ATOMIC_ACQUIRE),
+                __atomic_load_n(&gSliderAuthoritative, __ATOMIC_ACQUIRE),
+                kMaxDbv);
             uint32_t target = factor >= 65535u ? base
                 : (uint32_t)(((uint64_t)base * factor + 32767ull) / 65535ull);
             if (target < kMinDbv) target = kMinDbv;
@@ -536,8 +715,16 @@ extern "C" void qcom_dsi_backlight_start(void) {
         return;
     }
     /* Lock Samsung E6 panel to 120 Hz + TE ON and enable hardware smooth dimming at bring-up. */
-    (void)qcom_e6_lock_120hz(panel);
-    (void)qcom_e6_set_dimming(panel, true);
+    const int lockRc = qcom_e6_lock_120hz(panel);
+    const int dimRc = qcom_e6_set_dimming(panel, true);
+    syncDmaStats(panel);
+    if (lockRc != QCOM_DSI_OK) {
+        native_backlight_stats[8] = native_backlight_stats[8] + 1;
+        native_backlight_stats[9] = lockRc;
+    } else if (dimRc != QCOM_DSI_OK) {
+        native_backlight_stats[8] = native_backlight_stats[8] + 1;
+        native_backlight_stats[9] = dimRc;
+    }
 
     QcomDsiBacklight *bl = OSTypeAlloc(QcomDsiBacklight);
     if (!bl || !bl->init() || !bl->attach(IOService::getPlatform()) || !bl->startBacklight()) {
