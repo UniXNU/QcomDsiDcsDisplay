@@ -234,6 +234,7 @@ void testRec1Ext4LmBlendAndQosSnapshot() {
     assert(hw.rdMdp(dma0 + QCOM_DPU9_SSPP_MULTIRECT_OP) == 0u);
     const uint32_t expectedRemoved = sm8550_dpu9::rm::ctlFlushBit(4u) | sm8550_dpu9::rm::ctlFlushBit(8u);
     assert((hw.lastCtlFlush & expectedRemoved) == expectedRemoved);
+    assert((hw.lastCtlFlush & (1u << 17)) != 0u); /* CTL_FLUSH_MASK_CTL latches CTL_LAYER_* & CTL_FETCH_PIPE_ACTIVE */
     assert((hw.lastCtlFlush & (1u << 6)) != 0u); /* LM_0 flushed */
     assert(hw.rdMdp(ctl + 0x00b8u) == 0u); /* DMA4 detached */
 
@@ -414,6 +415,7 @@ void testScanoutBusyThreeStageHandoffAndBlank() {
     assert(hw.vbSuspendCalls == 1u && !hw.lastVbResetTe);
     assert(hw.rdMdp(sm8550_dpu9::ctlBase(0u) + sm8550_dpu9::kCtlFetchPipeActive) == 0u);
     assert((hw.rdMdp(sm8550_dpu9::ctlBase(0u) + sm8550_dpu9::kCtlLayer0) & (1u << 24)) != 0u);
+    assert((hw.lastCtlFlush & (1u << 17)) != 0u);
     assert((hw.lastCtlFlush & (1u << 6)) != 0u);
     assert((hw.lastCtlFlush & sm8550_dpu9::rm::ctlFlushBit(0u)) != 0u);
     assert(!ops->scanoutBusy(ops->context, compB));
@@ -546,6 +548,191 @@ void testKickoffCtl0SerializationHookAndFlushPending() {
 
 } // namespace
 
+void testTwoLayerVideoAndBgraOverlay() {
+    MockDpuHw hw;
+    hw.seedBootState(true);
+    const auto io = makeIo(hw);
+    qcom_dpu9_fuxi_host_reset(&io);
+    const NativeDpuBackendOps *ops = qcom_dpu9_fuxi_backend_ops();
+    /* V57AP virtual canvas 1206x2622 -> Samsung E6 1080x2400 (matches inline YouTube in Safari). */
+    assert(ops->start(ops->context, 1206u, 2622u, 120u));
+
+    const uint32_t ctl = sm8550_dpu9::ctlBase(0u);
+    const uint32_t vig0 = sm8550_dpu9::vigBase(0u);
+    const uint32_t dma0 = sm8550_dpu9::dmaBase(0u);
+    const uint32_t lm0 = sm8550_dpu9::lmBase(0u);
+    constexpr uint32_t kCtlFlushCtl = 1u << 17;
+    constexpr uint32_t kCtlFlushLm0 = 1u << 6;
+    const uint32_t flushVig0 = sm8550_dpu9::rm::ctlFlushBit(0u);
+    const uint32_t flushDma0 = sm8550_dpu9::rm::ctlFlushBit(4u);
+    const uint32_t fetchVig0 = sm8550_dpu9::rm::fetchActiveBit(0u);
+    const uint32_t fetchDma0 = sm8550_dpu9::rm::fetchActiveBit(4u);
+
+    /* 1. Start with 1-layer fullscreen BGRA on VIG0 (normal Safari UI). */
+    native_dpu::LayerDesc soloBgra = makeRgbLayer(0x10000000u, 0x80000000ull, 0, 0, 1206, 2622,
+                                                  0, 0, 1206, 2622, 1206 * 4u);
+    assert(ops->presentWithBackground(ops->context, &soloBgra, 1u, 0xff000000u, false, nullptr));
+    assert((hw.rdMdp(ctl + sm8550_dpu9::kCtlLayer0) & ~QCOM_DPU9_CTL_BORDER_EN) == 5u);
+    assert(hw.rdMdp(ctl + sm8550_dpu9::kCtlFetchPipeActive) == fetchVig0);
+    assert((hw.lastCtlFlush & (kCtlFlushCtl | kCtlFlushLm0 | flushVig0)) ==
+           (kCtlFlushCtl | kCtlFlushLm0 | flushVig0));
+    assert(native_dpu9_stats[3] == 1);
+
+    /* 2. Transition 1-layer -> 2-layer on V57AP 1206x2622 -> 1080x2400:
+     *    L0 = partial-rect '420v' video (VIG0@5), L1 = fullscreen scaled BGRA UI overlay (VIG1@6). */
+    const uint32_t vig1 = sm8550_dpu9::vigBase(1u);
+    const uint32_t flushVig1 = sm8550_dpu9::rm::ctlFlushBit(1u);
+    const uint32_t fetchVig1 = sm8550_dpu9::rm::fetchActiveBit(1u);
+    native_dpu::LayerDesc two[2]{};
+    two[0].active = true;
+    two[0].format = native_dpu::kFmtNv12Video;
+    two[0].stride = 1280u;
+    two[0].iova = 0x50000000u;
+    two[0].geom = {0, 0, 1280, 720, 0, 480, 1206, 678};
+    two[0].video = {0u, 1280u * 720u, 1280u, 1280u, 1280u * 720u * 3u / 2u, 709u, false, false, 0u};
+    two[0].surface = {0x90000000ull, 0x90010000ull, 0x90020000ull, two[0].iova, 360u, 1u, 0ull};
+    two[1] = makeRgbLayer(0x20000000u, 0x81000000ull, 0, 0, 1206, 2622,
+                          0, 0, 1206, 2622, 1206 * 4u);
+    assert(ops->canScanout(ops->context, two, 2u));
+    assert(ops->presentWithBackground(ops->context, two, 2u, 0xff000000u, true, nullptr));
+    assert(native_dpu9_stats[3] == 2 && native_dpu9_stats[2] == 0);
+    assert(hw.rdMdp(ctl + sm8550_dpu9::kCtlLayer0) == (QCOM_DPU9_CTL_BORDER_EN | (5u << 0) | (6u << 3)));
+    assert(hw.rdMdp(ctl + sm8550_dpu9::kCtlFetchPipeActive) == (fetchVig0 | fetchVig1));
+    assert((hw.lastCtlFlush & (kCtlFlushCtl | kCtlFlushLm0 | flushVig0 | flushVig1)) ==
+           (kCtlFlushCtl | kCtlFlushLm0 | flushVig0 | flushVig1));
+    assert(hw.rdMdp(vig0 + sm8550_dpu9::kSsppCsc10Offset) == 3u);
+    assert(hw.rdMdp(vig1 + sm8550_dpu9::kSsppSrc0Addr) == two[1].iova);
+    assert(hw.rdMdp(vig1 + sm8550_dpu9::kSsppSrc1Addr) == 0u);
+    assert(hw.rdMdp(vig1 + sm8550_dpu9::kSsppOutSize) == ((2400u << 16) | 1080u));
+    assert(hw.rdMdp(vig1 + sm8550_dpu9::kSsppQseed4OpMode) == (1u | (3u << 16) | (1u << 14) | (1u << 10) | (1u << 29)));
+    /* Fast-flip on 1206x2622 updates both VIG0 and VIG1 without CTL_FLUSH_CTL. */
+    two[0].iova = 0x51000000u;
+    two[1].iova = 0x21000000u;
+    assert(ops->presentWithBackground(ops->context, two, 2u, 0xff000000u, true, nullptr));
+    assert(native_dpu9_stats[2] == 1 && native_dpu9_stats[3] == 2);
+    assert((hw.lastCtlFlush & (flushVig0 | flushVig1)) == (flushVig0 | flushVig1));
+    assert((hw.lastCtlFlush & kCtlFlushCtl) == 0u);
+    /* Transition back 2-layer -> 1-layer BGRA (App Switcher): VIG1 detached, CTL_FLUSH_CTL set, VIG0 CSC10 cleared! */
+    soloBgra.iova = 0x12000000u;
+    assert(ops->presentWithBackground(ops->context, &soloBgra, 1u, 0xff000000u, true, nullptr));
+    assert(hw.rdMdp(ctl + sm8550_dpu9::kCtlLayer0) == (QCOM_DPU9_CTL_BORDER_EN | 5u));
+    assert(hw.rdMdp(ctl + sm8550_dpu9::kCtlFetchPipeActive) == fetchVig0);
+    assert((hw.lastCtlFlush & (kCtlFlushCtl | kCtlFlushLm0 | flushVig0 | flushVig1)) ==
+           (kCtlFlushCtl | kCtlFlushLm0 | flushVig0 | flushVig1));
+    assert(hw.rdMdp(vig0 + sm8550_dpu9::kSsppCsc10Offset) == 0u);
+    assert(hw.rdMdp(vig1 + sm8550_dpu9::kSsppQseed4OpMode) == 0u);
+    ops->stop(ops->context);
+
+    /* Panel-native 1080x2400 canvas: L0 = partial-rect '420v' video (VIG0@5), L1 = fullscreen BGRA UI (DMA0@6). */
+    hw.seedBootState(true);
+    qcom_dpu9_fuxi_host_reset(&io);
+    assert(ops->start(ops->context, 1080u, 2400u, 120u));
+
+    soloBgra = makeRgbLayer(0x10000000u, 0x80000000ull, 0, 0, 1080, 2400,
+                            0, 0, 1080, 2400, 1080 * 4u);
+    assert(ops->presentWithBackground(ops->context, &soloBgra, 1u, 0xff000000u, true, nullptr));
+    assert(native_dpu9_stats[3] == 1 && native_dpu9_stats[2] == 0);
+    assert(hw.rdMdp(ctl + sm8550_dpu9::kCtlFetchPipeActive) == fetchVig0);
+    assert((hw.lastCtlFlush & kCtlFlushCtl) != 0u);
+
+    two[0].geom = {0, 0, 1280, 720, 0, 480, 1080, 608};
+    two[1] = makeRgbLayer(0x20000000u, 0x81000000ull, 0, 0, 1080, 2400,
+                          0, 0, 1080, 2400, 1080 * 4u);
+    assert(ops->canScanout(ops->context, two, 2u));
+    assert(ops->presentWithBackground(ops->context, two, 2u, 0xff000000u, true, nullptr));
+    /* Layout changed -> MUST full-program (NOT fastFlip) and assert CTL_FLUSH_MASK_CTL (1<<17)! */
+    assert(native_dpu9_stats[3] == 2 && native_dpu9_stats[2] == 0);
+    assert(hw.rdMdp(ctl + sm8550_dpu9::kCtlLayer0) == (QCOM_DPU9_CTL_BORDER_EN | (5u << 0) | (6u << 18)));
+    assert(hw.rdMdp(ctl + sm8550_dpu9::kCtlLayerExt0) == 0u);
+    assert(hw.rdMdp(ctl + sm8550_dpu9::kCtlFetchPipeActive) == (fetchVig0 | fetchDma0));
+    assert((hw.lastCtlFlush & (kCtlFlushCtl | kCtlFlushLm0 | flushVig0 | flushDma0)) ==
+           (kCtlFlushCtl | kCtlFlushLm0 | flushVig0 | flushDma0));
+    /* Verify VIG0 video & DMA0 BGRA registers + LM_0 stages 4 & 5 blend config. */
+    assert(hw.rdMdp(vig0 + sm8550_dpu9::kSsppSrc0Addr) == two[0].iova + two[0].video.yBase);
+    assert(hw.rdMdp(vig0 + sm8550_dpu9::kSsppSrc1Addr) == two[0].iova + two[0].video.uvBase);
+    assert(hw.rdMdp(vig0 + sm8550_dpu9::kSsppOutSize) == ((608u << 16) | 1080u));
+    assert(hw.rdMdp(vig0 + sm8550_dpu9::kSsppOutXy) == (480u << 16));
+    assert(hw.rdMdp(vig0 + sm8550_dpu9::kSsppCsc10Offset) == 3u);
+    assert(hw.rdMdp(dma0 + sm8550_dpu9::kSsppSrc0Addr) == two[1].iova);
+    assert(hw.rdMdp(dma0 + sm8550_dpu9::kSsppSrc1Addr) == 0u);
+    assert(hw.rdMdp(dma0 + sm8550_dpu9::kSsppSrc2Addr) == 0u);
+    assert(hw.rdMdp(dma0 + sm8550_dpu9::kSsppSrc3Addr) == 0u);
+    assert(hw.rdMdp(dma0 + sm8550_dpu9::kSsppSrcFormat) == 0x000237ffu);
+    assert(hw.rdMdp(dma0 + sm8550_dpu9::kSsppSrcUnpackPat) == 0x03020001u);
+    assert(hw.rdMdp(dma0 + sm8550_dpu9::kSsppSrcYstride0) == 1080u * 4u);
+    assert(hw.rdMdp(dma0 + sm8550_dpu9::kSsppOutSize) == ((2400u << 16) | 1080u));
+    assert(hw.rdMdp(dma0 + sm8550_dpu9::kSsppOutXy) == 0u);
+    assert(hw.rdMdp(dma0 + QCOM_DPU9_SSPP_MULTIRECT_OP) == 0u);
+    assert(hw.rdMdp(lm0 + 0x20u + 4u * 0x18u) == 0x00000600u);
+    assert(hw.rdMdp(lm0 + 0x20u + 4u * 0x18u + 4u) == 0x00ff0000u);
+    assert(hw.rdMdp(lm0 + 0x20u + 5u * 0x18u) == 0x00000600u);
+    assert(hw.rdMdp(lm0 + 0x20u + 5u * 0x18u + 4u) == 0x00ff0000u);
+
+    /* 3. Same-layout fast-flip updates BOTH VIG0 (Y+UV) and DMA0 (BGRA, SRC1..3=0). */
+    two[0].iova = 0x52000000u;
+    two[1].iova = 0x22000000u;
+    assert(ops->presentWithBackground(ops->context, two, 2u, 0xff000000u, true, nullptr));
+    assert(native_dpu9_stats[2] == 1 && native_dpu9_stats[3] == 2);
+    assert(hw.rdMdp(vig0 + sm8550_dpu9::kSsppSrc0Addr) == two[0].iova + two[0].video.yBase);
+    assert(hw.rdMdp(vig0 + sm8550_dpu9::kSsppSrc1Addr) == two[0].iova + two[0].video.uvBase);
+    assert(hw.rdMdp(dma0 + sm8550_dpu9::kSsppSrc0Addr) == two[1].iova);
+    assert(hw.rdMdp(dma0 + sm8550_dpu9::kSsppSrc1Addr) == 0u);
+    assert((hw.lastCtlFlush & (flushVig0 | flushDma0)) == (flushVig0 | flushDma0));
+    assert((hw.lastCtlFlush & kCtlFlushCtl) == 0u);
+
+    /* 4. Reverse Z-order: L0 = fullscreen BGRA (DMA0@5), L1 = partial-rect '420v' video (VIG0@6). */
+    native_dpu::LayerDesc rev[2] = {two[1], two[0]};
+    assert(ops->canScanout(ops->context, rev, 2u));
+    assert(ops->presentWithBackground(ops->context, rev, 2u, 0xff000000u, true, nullptr));
+    assert(native_dpu9_stats[3] == 3);
+    assert(hw.rdMdp(ctl + sm8550_dpu9::kCtlLayer0) == (QCOM_DPU9_CTL_BORDER_EN | (5u << 18) | (6u << 0)));
+    assert(hw.rdMdp(ctl + sm8550_dpu9::kCtlFetchPipeActive) == (fetchVig0 | fetchDma0));
+    assert((hw.lastCtlFlush & (kCtlFlushCtl | kCtlFlushLm0 | flushVig0 | flushDma0)) ==
+           (kCtlFlushCtl | kCtlFlushLm0 | flushVig0 | flushDma0));
+
+    /* 5. 26C5035r underlay slot layout: {inactive, BGRA UI, '420v' video, inactive} -> video VIG0@5, UI DMA0@6. */
+    native_dpu::LayerDesc underlay[4]{};
+    underlay[1] = two[1];
+    underlay[2] = two[0];
+    assert(ops->canScanout(ops->context, underlay, 4u));
+    assert(ops->presentWithBackground(ops->context, underlay, 4u, 0xff000000u, true, nullptr));
+    assert(hw.rdMdp(ctl + sm8550_dpu9::kCtlLayer0) == (QCOM_DPU9_CTL_BORDER_EN | (5u << 0) | (6u << 18)));
+    assert(hw.rdMdp(ctl + sm8550_dpu9::kCtlFetchPipeActive) == (fetchVig0 | fetchDma0));
+    assert((hw.lastCtlFlush & kCtlFlushCtl) != 0u);
+
+    /* 6. Transition 2-layer -> 1-layer BGRA (App Switcher): DMA0 detached, VIG0 CSC10 & SRC1..3 cleared, CTL_FLUSH_CTL set! */
+    soloBgra.iova = 0x15000000u;
+    assert(ops->presentWithBackground(ops->context, &soloBgra, 1u, 0xff000000u, true, nullptr));
+    assert(hw.rdMdp(ctl + sm8550_dpu9::kCtlLayer0) == (QCOM_DPU9_CTL_BORDER_EN | 5u));
+    assert(hw.rdMdp(ctl + sm8550_dpu9::kCtlFetchPipeActive) == fetchVig0);
+    assert((hw.lastCtlFlush & (kCtlFlushCtl | kCtlFlushLm0 | flushVig0 | flushDma0)) ==
+           (kCtlFlushCtl | kCtlFlushLm0 | flushVig0 | flushDma0));
+    assert(hw.rdMdp(vig0 + sm8550_dpu9::kSsppCsc10Offset) == 0u);
+    assert(hw.rdMdp(vig0 + sm8550_dpu9::kSsppSrc0Addr) == soloBgra.iova);
+    assert(hw.rdMdp(vig0 + sm8550_dpu9::kSsppSrc1Addr) == 0u);
+    assert(hw.rdMdp(vig0 + sm8550_dpu9::kSsppSrc2Addr) == 0u);
+    assert(hw.rdMdp(vig0 + sm8550_dpu9::kSsppSrc3Addr) == 0u);
+    ops->stop(ops->context);
+
+    /* 7. Zero UEFI QoS snapshot on VIG0 must NOT clobber non-zero reset defaults on DMA0. */
+    hw.seedBootState(true);
+    hw.mdp[(vig0 + 0x0060u) / 4u] = 0u;
+    hw.mdp[(vig0 + 0x0064u) / 4u] = 0u;
+    hw.mdp[(vig0 + 0x006cu) / 4u] = 0u;
+    hw.mdp[(vig0 + 0x0074u) / 4u] = 0u;
+    hw.mdp[(vig0 + 0x0078u) / 4u] = 0u;
+    hw.mdp[(vig0 + 0x0134u) / 4u] = 0u;
+    hw.mdp[(vig0 + 0x0330u) / 4u] = 0u;
+    hw.mdp[(dma0 + 0x0060u) / 4u] = 0xdead0001u;
+    hw.mdp[(dma0 + 0x0330u) / 4u] = 0x00000007u;
+    qcom_dpu9_fuxi_host_reset(&io);
+    assert(ops->start(ops->context, 1080u, 2400u, 120u));
+    assert(ops->presentWithBackground(ops->context, two, 2u, 0xff000000u, false, nullptr));
+    assert(hw.rdMdp(dma0 + 0x0060u) == 0xdead0001u);
+    assert(hw.rdMdp(dma0 + 0x0330u) == 0x00000007u);
+    ops->stop(ops->context);
+}
+
 int main() {
     testV2OpsAndDefaults();
     testRec1Ext4LmBlendAndQosSnapshot();
@@ -554,6 +741,7 @@ int main() {
     testScanoutBusyThreeStageHandoffAndBlank();
     testUbwcGatingMetaErrorAnd16Slots();
     testKickoffCtl0SerializationHookAndFlushPending();
-    std::puts("PASS: test_dpu9_fuxi_scanout (all 11 DPU 9.0 + DSI0 kickoff serialization suites passed)");
+    testTwoLayerVideoAndBgraOverlay();
+    std::puts("PASS: test_dpu9_fuxi_scanout (all 12 DPU 9.0 + 2-layer video/BGRA + DSI0 kickoff serialization suites passed)");
     return 0;
 }

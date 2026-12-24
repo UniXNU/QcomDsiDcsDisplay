@@ -38,6 +38,7 @@ namespace {
 
 constexpr uint8_t  kFuxiMixers              = 1u;
 constexpr uint32_t kCtlFlushLm0             = 1u << 6;
+constexpr uint32_t kCtlFlushCtl             = 1u << 17; // CTL_FLUSH_MASK_CTL: latches CTL_LAYER_* & CTL_FETCH_PIPE_ACTIVE
 constexpr uint32_t kCtlLayerExt4            = QCOM_DPU9_CTL_LAYER_EXT4; // +0x00b8 (DMA4/DMA5)
 constexpr uint32_t kCtlBorderEn             = QCOM_DPU9_CTL_BORDER_EN;  // BIT(24)
 
@@ -420,15 +421,15 @@ static void initPipeFromVig0Qos(FuxiDpu9State &st, unsigned pipe) {
     st.io.wrMdp(st.io.cookie, base + kSsppExclRec, 0u);
     st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppUbwcStaticCtrl, 0u);
     st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppFetchConfig, fetchCfg);
-    st.io.wrMdp(st.io.cookie, base + kSsppDangerLut, st.vig0Qos.dangerLut);
-    st.io.wrMdp(st.io.cookie, base + kSsppSafeLut, st.vig0Qos.safeLut);
-    st.io.wrMdp(st.io.cookie, base + kSsppQosCtrl, st.vig0Qos.qosCtrl);
-    st.io.wrMdp(st.io.cookie, base + kSsppCreqLut0, st.vig0Qos.creq0);
-    st.io.wrMdp(st.io.cookie, base + kSsppCreqLut1, st.vig0Qos.creq1);
+    if (st.vig0Qos.dangerLut) st.io.wrMdp(st.io.cookie, base + kSsppDangerLut, st.vig0Qos.dangerLut);
+    if (st.vig0Qos.safeLut)   st.io.wrMdp(st.io.cookie, base + kSsppSafeLut, st.vig0Qos.safeLut);
+    if (st.vig0Qos.qosCtrl)   st.io.wrMdp(st.io.cookie, base + kSsppQosCtrl, st.vig0Qos.qosCtrl);
+    if (st.vig0Qos.creq0)     st.io.wrMdp(st.io.cookie, base + kSsppCreqLut0, st.vig0Qos.creq0);
+    if (st.vig0Qos.creq1)     st.io.wrMdp(st.io.cookie, base + kSsppCreqLut1, st.vig0Qos.creq1);
     st.io.wrMdp(st.io.cookie, base + kSsppSysCache, 0u);
-    st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppCdpCntl, st.vig0Qos.cdpCntl);
+    if (st.vig0Qos.cdpCntl)   st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppCdpCntl, st.vig0Qos.cdpCntl);
     st.io.wrMdp(st.io.cookie, base + kSsppMultirectOp, 0u);
-    st.io.wrMdp(st.io.cookie, base + kSsppClkCtrl, st.vig0Qos.clkCtrl);
+    if (st.vig0Qos.clkCtrl)   st.io.wrMdp(st.io.cookie, base + kSsppClkCtrl, st.vig0Qos.clkCtrl);
     st.initedPipeMask |= pBit;
 }
 
@@ -489,7 +490,7 @@ static void resetPipeUbwcState(FuxiDpu9State &st, unsigned pipe) {
 }
 
 static void programPipeAddresses(FuxiDpu9State &st, const sm8550_dpu9::rm::Assign &a,
-                                 const native_dpu::LayerDesc &L) {
+                                 const native_dpu::LayerDesc &L, bool pipeHasMr) {
     const uint32_t base = sm8550_dpu9::ssppBase(a.pipe);
     if (a.rect == 1u) {
         st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrc1Addr, L.iova);
@@ -500,11 +501,14 @@ static void programPipeAddresses(FuxiDpu9State &st, const sm8550_dpu9::rm::Assig
         st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrc3Addr, 0u);
     } else if (L.ubwc.active) {
         st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrc0Addr, L.iova + L.ubwc.pixelOffset);
-        st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrc1Addr, 0u);
+        if (!pipeHasMr) st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrc1Addr, 0u);
         st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrc2Addr, L.iova);
         st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrc3Addr, 0u);
     } else {
         st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrc0Addr, L.iova);
+        if (!pipeHasMr) st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrc1Addr, 0u);
+        st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrc2Addr, 0u);
+        st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrc3Addr, 0u);
     }
 }
 
@@ -672,7 +676,7 @@ static void programPipeRec0(FuxiDpu9State &st, const sm8550_dpu9::rm::Assign &a,
     if (!pipeHasMr) {
         st.io.wrMdp(st.io.cookie, base + kSsppMultirectOp, 0u);
     }
-    programPipeAddresses(st, a, L);
+    programPipeAddresses(st, a, L, pipeHasMr);
 }
 
 /* SmartDMA v2.5 REC1 programming (PadDpuScanout.inc:2696-2720).
@@ -766,7 +770,7 @@ static void programCtl0SingleLm(FuxiDpu9State &st, const sm8550_dpu9::rm::Plan &
                                 bool blank, uint32_t bgArgb, uint32_t extraFlushMask) {
     const uint32_t ctl = sm8550_dpu9::ctlBase(0u);
     uint32_t fetchActive = 0u;
-    uint32_t flushMask = kCtlFlushLm0 | extraFlushMask;
+    uint32_t flushMask = kCtlFlushCtl | kCtlFlushLm0 | extraFlushMask;
     uint32_t ext[5] = {};
     ext[0] = kCtlBorderEn; // Always enable LM_0 border layer (PadDpuScanout.inc:2491)
 
@@ -1011,7 +1015,15 @@ static bool fuxiDpu9PresentWithBackground(void *ctx, const native_dpu::LayerDesc
         uint32_t flushMask = 0u;
         for (unsigned i = 0; i < st->lastPlan.count; ++i) {
             const auto &a = st->lastPlan.items[i];
-            programPipeAddresses(*st, a, layers[a.layer]);
+            if (a.rect != 0u) continue;
+            const bool pipeHasMr = (st->lastPlan.mrPipeMask & (1u << a.pipe)) != 0u;
+            programPipeAddresses(*st, a, layers[a.layer], pipeHasMr);
+            flushMask |= sm8550_dpu9::rm::ctlFlushBit(a.pipe);
+        }
+        for (unsigned i = 0; i < st->lastPlan.count; ++i) {
+            const auto &a = st->lastPlan.items[i];
+            if (a.rect != 1u) continue;
+            programPipeAddresses(*st, a, layers[a.layer], true);
             flushMask |= sm8550_dpu9::rm::ctlFlushBit(a.pipe);
         }
         if (applyBorderColor(*st, background, false)) {
