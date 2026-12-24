@@ -1180,7 +1180,6 @@ const NativeDpuBackendOps gFuxiDpu9Ops = {
     native_dpu::kCapMultiLayer |
         native_dpu::kCapSmartDma |
         native_dpu::kCapQseed4 |
-        native_dpu::kCapYuvNv12P010 |
         native_dpu::kCap10BitL10r |
         native_dpu::kCapFp16Rgha |
         native_dpu::kCapUbwcDirect |
