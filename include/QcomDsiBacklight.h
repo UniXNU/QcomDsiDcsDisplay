@@ -17,7 +17,9 @@ extern "C" {
 #define QCOM_DSI_BL_MIN_NITS            2u
 #define QCOM_DSI_BL_MID_NITS            140u
 #define QCOM_DSI_BL_MAX_NITS            500u
-#define QCOM_DSI_BL_FADE_STEP_MS        QCOM_E6_FRAME_STEP_MS
+/* Pace fade steps at 16 ms (~60 Hz, integer divisor of 120 Hz) to cut DCS 0x51 traffic
+ * in half and eliminate the 125 Hz vs 120 Hz beat against DPU9 CMD-mode bursts. */
+#define QCOM_DSI_BL_FADE_STEP_MS        16u
 
 /* Fixed-point Q16.16 nits -> 12-bit DBV mapping using the Samsung E6 perceptual curve. */
 uint32_t qcom_dsi_backlight_dbv_for_nits(int32_t nits_q16, uint32_t max_dbv);

@@ -27,19 +27,33 @@ typedef struct {
     tx_record_t log[MAX_TX_LOG];
     size_t log_count;
     uint32_t mdp_busy_polls_remaining;
+    bool keep_mdp_busy;
+    bool assert_mdp_busy_on_trig;
     bool inject_post_error;
     bool inject_timeout;
+    bool sticky_error_stuck;
     int lock_depth;
     uint32_t total_delay_us;
+    uint32_t sleep_step_calls;
+    uint32_t tpg_fifo_reset_pulses;
+    uint32_t ack_err_zero_writes;
+    uint32_t kickoff_polls_remaining;
+    uint32_t kickoff_to_mdp_busy_polls;
+    bool check_idle_on_tx;
 } mock_dsi_t;
 
 static uint32_t mock_dsi_rd32(void *cookie, uint32_t off)
 {
     mock_dsi_t *m = (mock_dsi_t *)cookie;
     assert(off < sizeof(m->regs) && (off & 3u) == 0u);
-    if (off == QCOM_DSI_REG_STATUS0 && m->mdp_busy_polls_remaining > 0u) {
-        m->mdp_busy_polls_remaining -= 1u;
-        return m->regs[off / 4u] | QCOM_DSI_STATUS0_MDP_BUSY;
+    if (off == QCOM_DSI_REG_STATUS0) {
+        if (m->keep_mdp_busy) {
+            return m->regs[off / 4u] | QCOM_DSI_STATUS0_MDP_BUSY;
+        }
+        if (m->mdp_busy_polls_remaining > 0u) {
+            m->mdp_busy_polls_remaining -= 1u;
+            return m->regs[off / 4u] | QCOM_DSI_STATUS0_MDP_BUSY;
+        }
     }
     return m->regs[off / 4u];
 }
@@ -49,11 +63,44 @@ static void mock_dsi_wr32(void *cookie, uint32_t off, uint32_t val)
     mock_dsi_t *m = (mock_dsi_t *)cookie;
     assert(off < sizeof(m->regs) && (off & 3u) == 0u);
     if (off == QCOM_DSI_REG_INTR_CTRL) {
-        /* W1C clears status bits that are written as 1 while preserving mask bits. */
+        /* W1C clears status bits that are written as 1 while updating mask bits. */
         const uint32_t prev = m->regs[off / 4u];
-        const uint32_t cleared_status = (prev & QCOM_DSI_INT_STATUS_BITS) & ~(val & QCOM_DSI_INT_STATUS_BITS);
+        uint32_t cleared_status = (prev & QCOM_DSI_INT_STATUS_BITS) & ~(val & QCOM_DSI_INT_STATUS_BITS);
+        if (m->sticky_error_stuck && (prev & QCOM_DSI_INT_ERROR) != 0u) {
+            cleared_status |= QCOM_DSI_INT_ERROR;
+        }
         const uint32_t masks = val & ~QCOM_DSI_INT_STATUS_BITS;
         m->regs[off / 4u] = masks | cleared_status;
+        return;
+    }
+    if (off == QCOM_DSI_REG_STATUS0) {
+        /* Only bit 31 INTERLEAVE_OP_CONTENTION is W1C. */
+        m->regs[off / 4u] &= ~(val & QCOM_DSI_STATUS0_INTERLEAVE_ERR);
+        return;
+    }
+    if (off == QCOM_DSI_REG_FIFO_STATUS) {
+        m->regs[off / 4u] &= ~(val & QCOM_DSI_FIFO_ERR_MASK);
+        return;
+    }
+    if (off == QCOM_DSI_REG_ACK_ERR_STATUS) {
+        if (val == 0u) {
+            m->ack_err_zero_writes += 1u;
+            m->regs[off / 4u] = 0u;
+        } else {
+            m->regs[off / 4u] &= ~val;
+        }
+        return;
+    }
+    if (off == QCOM_DSI_REG_DLN0_PHY_ERR) {
+        m->regs[off / 4u] &= ~(val & QCOM_DSI_DLN0_PHY_ERR_MASK);
+        return;
+    }
+    if (off == QCOM_DSI_REG_TIMEOUT_STATUS) {
+        m->regs[off / 4u] &= ~(val & QCOM_DSI_TIMEOUT_ERR_MASK);
+        return;
+    }
+    if (off == QCOM_DSI_REG_CLK_STATUS) {
+        m->regs[off / 4u] &= ~(val & QCOM_DSI_CLK_STATUS_PLL_UNLOCK);
         return;
     }
     if (off == QCOM_DSI_REG_TPG_FIFO) {
@@ -61,12 +108,23 @@ static void mock_dsi_wr32(void *cookie, uint32_t off, uint32_t val)
         m->fifo_buf[m->fifo_pos++] = val;
         return;
     }
+    if (off == QCOM_DSI_REG_TPG_CTRL && val != 0u && m->check_idle_on_tx) {
+        assert(m->lock_depth == 1);
+        assert(m->kickoff_polls_remaining == 0u);
+        assert(m->mdp_busy_polls_remaining == 0u);
+    }
     if (off == QCOM_DSI_REG_TPG_FIFO_RESET && val == 1u) {
+        m->tpg_fifo_reset_pulses += 1u;
         m->fifo_pos = 0u;
     }
     m->regs[off / 4u] = val;
 
     if (off == QCOM_DSI_REG_TRIG_DMA && val == 1u) {
+        if (m->check_idle_on_tx) {
+            assert(m->lock_depth == 1);
+            assert(m->kickoff_polls_remaining == 0u);
+            assert(m->mdp_busy_polls_remaining == 0u);
+        }
         assert(m->regs[QCOM_DSI_REG_TPG_CTRL / 4u] == QCOM_DSI_TPG_CTRL_CMD_FIFO);
         if (m->log_count < MAX_TX_LOG) {
             tx_record_t *rec = &m->log[m->log_count++];
@@ -78,6 +136,9 @@ static void mock_dsi_wr32(void *cookie, uint32_t off, uint32_t val)
                 rec->words[i] = m->fifo_buf[i];
             }
             rec->low_power = (m->regs[QCOM_DSI_REG_CMD_DMA_CTRL / 4u] & QCOM_DSI_CMD_DMA_LOW_POWER) != 0u;
+        }
+        if (m->assert_mdp_busy_on_trig) {
+            m->keep_mdp_busy = true;
         }
         if (m->inject_post_error) {
             m->regs[QCOM_DSI_REG_INTR_CTRL / 4u] |= QCOM_DSI_INT_ERROR;
@@ -91,6 +152,9 @@ static void mock_dsi_delay_us(void *cookie, uint32_t us)
 {
     mock_dsi_t *m = (mock_dsi_t *)cookie;
     m->total_delay_us += us;
+    if (us >= 1000u) {
+        m->sleep_step_calls += 1u;
+    }
 }
 
 static void mock_dsi_barrier(void *cookie)
@@ -561,13 +625,172 @@ static void test_dsi_error_recovery_restores_regs(void)
     assert(m.regs[QCOM_DSI_REG_DMA_SCHEDULE_CTRL / 4u] == 0x00000002u);
     assert(m.lock_depth == 0);
 
-    /* Post-error path restores TPG and DMA registers cleanly. */
+    /* Post-error path restores TPG and DMA registers cleanly and clears sticky BIT 24. */
     m.inject_timeout = false;
     m.inject_post_error = true;
     assert(qcom_dsi_cmd_dma_tx_dcs(&dma, QCOM_MIPI_DSI_DCS_SHORT_WRITE_PARAM,
                                    te_on, sizeof(te_on), QCOM_DSI_TX_HS) == QCOM_DSI_ERR_LINK_POST_ERR);
     assert(m.regs[QCOM_DSI_REG_TPG_CTRL / 4u] == 0u);
     assert(m.regs[QCOM_DSI_REG_CMD_DMA_CTRL / 4u] == 0x14000000u);
+    assert((m.regs[QCOM_DSI_REG_INTR_CTRL / 4u] & QCOM_DSI_INT_ERROR) == 0u);
+    assert(m.lock_depth == 0);
+}
+
+static void test_dsi_intr_ctrl_masks_polled_irqs(void)
+{
+    mock_dsi_t m;
+    qcom_dsi_cmd_dma_t dma;
+
+    /* Simulate UEFI leaving all SM8550 DSI0 IRQ enable masks + stale status bits armed. */
+    memset(&m, 0, sizeof(m));
+    m.regs[QCOM_DSI_REG_HW_VERSION / 4u] = 0x20070000u;
+    m.regs[QCOM_DSI_REG_CTRL / 4u] = 0x000001f5u;
+    m.regs[QCOM_DSI_REG_CMD_DMA_CTRL / 4u] = 0x14000000u;
+    m.regs[QCOM_DSI_REG_DMA_SCHEDULE_CTRL / 4u] = 0x00000002u;
+    m.regs[QCOM_DSI_REG_INTR_CTRL / 4u] = QCOM_DSI_INT_ENABLE_MASK_BITS |
+                                          QCOM_DSI_INT_CMD_DMA_DONE |
+                                          QCOM_DSI_INT_CMD_MDP_DONE;
+
+    qcom_dsi_io_ops_t ops = {
+        &m, mock_dsi_rd32, mock_dsi_wr32, mock_dsi_delay_us,
+        mock_dsi_barrier, mock_dsi_lock, mock_dsi_unlock,
+    };
+    qcom_dsi_cmd_dma_init(&dma, &ops);
+    assert((m.regs[QCOM_DSI_REG_INTR_CTRL / 4u] & QCOM_DSI_INT_ENABLE_MASK_BITS) == 0u);
+    assert((m.regs[QCOM_DSI_REG_INTR_CTRL / 4u] & QCOM_DSI_INT_STATUS_BITS) == 0u);
+    assert(m.lock_depth == 0);
+
+    /* Even if stray enable bits appear before a TX, TX clears them so DSI0 never asserts SPI 83. */
+    m.regs[QCOM_DSI_REG_INTR_CTRL / 4u] |= QCOM_DSI_INT_CMD_DMA_DONE_MASK | QCOM_DSI_INT_ERROR_MASK;
+    const uint8_t dcs51[3] = {0x51u, 0x04u, 0x3eu};
+    assert(qcom_dsi_cmd_dma_tx_dcs(&dma, QCOM_MIPI_DSI_DCS_LONG_WRITE,
+                                   dcs51, sizeof(dcs51), QCOM_DSI_TX_HS) == QCOM_DSI_OK);
+    assert((m.regs[QCOM_DSI_REG_INTR_CTRL / 4u] & QCOM_DSI_INT_ENABLE_MASK_BITS) == 0u);
+
+    /* Fade pacing must be 16 ms (~60 Hz integer divisor of 120 Hz, eliminating 125 Hz beat). */
+    assert(QCOM_DSI_BL_FADE_STEP_MS == 16u);
+}
+
+static void test_sticky_int_error_bit24_clears_and_recovers(void)
+{
+    mock_dsi_t m;
+    qcom_dsi_cmd_dma_t dma;
+    init_mock_dsi(&m, &dma);
+
+    /* 1. Pre-existing sticky BIT 24 + all 6 underlying error sources must W1C-clear and recover! */
+    m.regs[QCOM_DSI_REG_ERR_INT_MASK0 / 4u] = 0x13ff3fe0u;
+    m.regs[QCOM_DSI_REG_STATUS0 / 4u] |= QCOM_DSI_STATUS0_INTERLEAVE_ERR;
+    m.regs[QCOM_DSI_REG_FIFO_STATUS / 4u] = (1u << 10); /* CMD_DMA_FIFO_UNDERFLOW */
+    m.regs[QCOM_DSI_REG_ACK_ERR_STATUS / 4u] = (1u << 16);
+    m.regs[QCOM_DSI_REG_DLN0_PHY_ERR / 4u] = (1u << 12);
+    m.regs[QCOM_DSI_REG_TIMEOUT_STATUS / 4u] = (1u << 0);
+    m.regs[QCOM_DSI_REG_CLK_STATUS / 4u] = QCOM_DSI_CLK_STATUS_PLL_UNLOCK;
+    m.regs[QCOM_DSI_REG_INTR_CTRL / 4u] |= QCOM_DSI_INT_ERROR;
+
+    const uint8_t dcs51[3] = {0x51u, 0x03u, 0x20u};
+    assert(qcom_dsi_cmd_dma_tx_dcs(&dma, QCOM_MIPI_DSI_DCS_LONG_WRITE,
+                                   dcs51, sizeof(dcs51), QCOM_DSI_TX_HS) == QCOM_DSI_OK);
+    assert((m.regs[QCOM_DSI_REG_INTR_CTRL / 4u] & QCOM_DSI_INT_ERROR) == 0u);
+    assert((m.regs[QCOM_DSI_REG_STATUS0 / 4u] & QCOM_DSI_STATUS0_INTERLEAVE_ERR) == 0u);
+    assert((m.regs[QCOM_DSI_REG_FIFO_STATUS / 4u] & QCOM_DSI_FIFO_ERR_MASK) == 0u);
+    assert(m.regs[QCOM_DSI_REG_ACK_ERR_STATUS / 4u] == 0u && m.ack_err_zero_writes >= 1u);
+    assert((m.regs[QCOM_DSI_REG_DLN0_PHY_ERR / 4u] & QCOM_DSI_DLN0_PHY_ERR_MASK) == 0u);
+    assert((m.regs[QCOM_DSI_REG_TIMEOUT_STATUS / 4u] & QCOM_DSI_TIMEOUT_ERR_MASK) == 0u);
+    assert((m.regs[QCOM_DSI_REG_CLK_STATUS / 4u] & QCOM_DSI_CLK_STATUS_PLL_UNLOCK) == 0u);
+    assert(dma.stats.error_clears == 1u);
+    assert(dma.stats.last_err_sources == 0x3fu);
+    assert(dma.stats.last_err_mask0 == 0x13ff3fe0u);
+    assert(dma.stats.tx_ok == 1u);
+
+    /* 2. Transient post-TX BIT 24 error returns -6, clears BIT 24, and subsequent TX succeeds! */
+    m.inject_post_error = true;
+    assert(qcom_dsi_cmd_dma_tx_dcs(&dma, QCOM_MIPI_DSI_DCS_LONG_WRITE,
+                                   dcs51, sizeof(dcs51), QCOM_DSI_TX_HS) == QCOM_DSI_ERR_LINK_POST_ERR);
+    assert((m.regs[QCOM_DSI_REG_INTR_CTRL / 4u] & QCOM_DSI_INT_ERROR) == 0u);
+    assert(dma.stats.error_clears == 2u);
+
+    m.inject_post_error = false;
+    assert(qcom_dsi_cmd_dma_tx_dcs(&dma, QCOM_MIPI_DSI_DCS_LONG_WRITE,
+                                   dcs51, sizeof(dcs51), QCOM_DSI_TX_HS) == QCOM_DSI_OK);
+    assert(dma.stats.tx_ok == 2u);
+
+    /* 3. Unrecoverable hardware-stuck BIT 24 still fails cleanly with QCOM_DSI_ERR_LINK_PRE_ERR (-5). */
+    m.sticky_error_stuck = true;
+    m.regs[QCOM_DSI_REG_INTR_CTRL / 4u] |= QCOM_DSI_INT_ERROR;
+    const size_t logs_before = m.log_count;
+    assert(qcom_dsi_cmd_dma_tx_dcs(&dma, QCOM_MIPI_DSI_DCS_LONG_WRITE,
+                                   dcs51, sizeof(dcs51), QCOM_DSI_TX_HS) == QCOM_DSI_ERR_LINK_PRE_ERR);
+    assert(m.log_count == logs_before);
+    assert(m.lock_depth == 0);
+}
+
+static void test_mdp_busy_prevents_destructive_tpg_fifo_reset(void)
+{
+    mock_dsi_t m;
+    qcom_dsi_cmd_dma_t dma;
+    init_mock_dsi(&m, &dma);
+
+    /* Timeout while live MDP pixel burst stays active: MUST NOT pulse TPG_FIFO_RESET or clobber DMA! */
+    m.inject_timeout = true;
+    m.assert_mdp_busy_on_trig = true;
+    dma.timeout_us = 2500u;
+
+    const uint8_t dcs51[3] = {0x51u, 0x05u, 0x00u};
+    assert(qcom_dsi_cmd_dma_tx_dcs(&dma, QCOM_MIPI_DSI_DCS_LONG_WRITE,
+                                   dcs51, sizeof(dcs51), QCOM_DSI_TX_HS) == QCOM_DSI_ERR_TIMEOUT);
+    assert(m.tpg_fifo_reset_pulses == 0u);
+    assert(m.regs[QCOM_DSI_REG_TPG_CTRL / 4u] == QCOM_DSI_TPG_CTRL_CMD_FIFO);
+    assert(dma.pending_restore);
+    assert(dma.stats.deferred_resets == 1u);
+    /* Polling must transition from 10 us spin to 1 ms sleep steps instead of 58.5 ms busy-spin. */
+    assert(m.sleep_step_calls >= 8u);
+    assert(m.lock_depth == 0);
+
+    /* Once MDP_BUSY clears, next TX safely completes deferred restore and succeeds cleanly. */
+    m.keep_mdp_busy = false;
+    m.inject_timeout = false;
+    m.assert_mdp_busy_on_trig = false;
+    assert(qcom_dsi_cmd_dma_tx_dcs(&dma, QCOM_MIPI_DSI_DCS_LONG_WRITE,
+                                   dcs51, sizeof(dcs51), QCOM_DSI_TX_HS) == QCOM_DSI_OK);
+    assert(!dma.pending_restore);
+    assert(m.tpg_fifo_reset_pulses == 2u); /* 1 deferred cleanup + 1 normal post-TX cleanup */
+    assert(m.regs[QCOM_DSI_REG_TPG_CTRL / 4u] == 0u);
+    assert(m.regs[QCOM_DSI_REG_CMD_DMA_CTRL / 4u] == 0x14000000u);
+    assert(m.regs[QCOM_DSI_REG_DMA_SCHEDULE_CTRL / 4u] == 0x00000002u);
+    assert(m.regs[QCOM_DSI_REG_DMA_LEN / 4u] == 0u);
+}
+
+static bool mock_kickoff_pending(void *cookie)
+{
+    mock_dsi_t *m = (mock_dsi_t *)cookie;
+    assert(m->lock_depth == 1);
+    if (m->kickoff_polls_remaining > 0u) {
+        m->kickoff_polls_remaining -= 1u;
+        if (m->kickoff_polls_remaining == 0u && m->kickoff_to_mdp_busy_polls > 0u) {
+            /* Simulate TE firing when CTL_0_FLUSH clears -> MDP_BUSY asserts for pixel burst. */
+            m->mdp_busy_polls_remaining = m->kickoff_to_mdp_busy_polls;
+        }
+        return true;
+    }
+    return false;
+}
+
+static void test_dpu9_kickoff_serialization_hook(void)
+{
+    mock_dsi_t m;
+    qcom_dsi_cmd_dma_t dma;
+    init_mock_dsi(&m, &dma);
+
+    qcom_dsi_cmd_dma_set_busy_hook(&dma, mock_kickoff_pending, &m);
+    m.kickoff_polls_remaining = 3u;
+    m.kickoff_to_mdp_busy_polls = 4u;
+    m.check_idle_on_tx = true;
+
+    const uint8_t dcs51[3] = {0x51u, 0x02u, 0x80u};
+    assert(qcom_dsi_cmd_dma_tx_dcs(&dma, QCOM_MIPI_DSI_DCS_LONG_WRITE,
+                                   dcs51, sizeof(dcs51), QCOM_DSI_TX_HS) == QCOM_DSI_OK);
+    assert(m.kickoff_polls_remaining == 0u);
+    assert(m.mdp_busy_polls_remaining == 0u);
     assert(m.lock_depth == 0);
 }
 
@@ -580,6 +803,10 @@ int main(void)
     test_dpu9_120hz_te_vblank();
     test_ubwc4_and_qseed4_packing();
     test_dsi_error_recovery_restores_regs();
-    printf("PASS: test_dsi_dcs_120hz (all 7 test suites passed)\n");
+    test_dsi_intr_ctrl_masks_polled_irqs();
+    test_sticky_int_error_bit24_clears_and_recovers();
+    test_mdp_busy_prevents_destructive_tpg_fifo_reset();
+    test_dpu9_kickoff_serialization_hook();
+    printf("PASS: test_dsi_dcs_120hz (all 11 test suites passed)\n");
     return 0;
 }
