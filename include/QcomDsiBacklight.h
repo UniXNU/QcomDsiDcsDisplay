@@ -35,6 +35,12 @@ bool qcom_dsi_backlight_should_record_lit(uint32_t goal, bool slider_authoritati
  * when last_lit was never set above kMinDbv by an authoritative user slider. */
 uint32_t qcom_dsi_backlight_wake_dbv(uint32_t last_lit, bool slider_authoritative, uint32_t max_dbv);
 
+/* Returns true only when qcom_e6_standby_wake() succeeded or transitioned panel->awake
+ * from false to true (partial wake: DCS 0x29 succeeded, 120 Hz lock timed out).
+ * Prevents falsely clearing gNeedDisplayOn when panel->awake was already true from an
+ * earlier failed sleep and standby_wake() failed before sending DCS 0x29. */
+bool qcom_dsi_backlight_wake_cleared_need_on(int rc, bool was_awake, bool now_awake);
+
 extern volatile int32_t native_backlight_stats[16];
 
 #if defined(KERNEL) || defined(XNU_KERNEL_PRIVATE)
