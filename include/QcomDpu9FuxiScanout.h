@@ -296,6 +296,7 @@ bool native_adreno_note_ubwc_companion(uint64_t anchor_pa, void *companion_desc,
                                        uint32_t bytes, uint32_t m0, uint32_t m1, uint32_t m2);
 void native_adreno_clear_ubwc_surface(uint64_t first_pa);
 void native_adreno_clear_ubwc_by_companion(void *companion_desc);
+void native_adreno_clear_ubwc_by_anchor(uint64_t anchor_pa);
 bool native_dpu_query_ubwc_surface(uint64_t anchor_pa, uint32_t *out_total_bytes,
                                    uint32_t *out_pixel_offset, uint32_t *out_pixel_pitch,
                                    uint32_t *out_flag_pitch);
@@ -320,6 +321,12 @@ void qcom_dpu9_fuxi_host_reset(const qcom_dpu9_fuxi_host_io_t *io);
 void qcom_dpu9_fuxi_host_set_dsi_lock(void (*lock_fn)(void *cookie),
                                       void (*unlock_fn)(void *cookie),
                                       void *cookie);
+void qcom_dpu9_fuxi_host_set_ubwc_hooks(void (*lock_fn)(void *cookie),
+                                        void (*unlock_fn)(void *cookie),
+                                        void (*retain_fn)(void *cookie, void *comp_desc),
+                                        void (*release_fn)(void *cookie, void *comp_desc),
+                                        void *cookie);
+bool native_dpu_ubwc_companion_matches(uint64_t anchor_pa, const void *comp_desc, bool cur_active);
 bool qcom_dpu9_fuxi_host_ctl0_flush_pending(void *cookie);
 void qcom_dpu9_fuxi_host_exercise_rec1_and_ext4(uint32_t rec0_iova, uint32_t rec0_stride,
                                                 uint32_t rec1_iova, uint32_t rec1_stride,

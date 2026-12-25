@@ -1302,9 +1302,26 @@ uint32_t gUbwcEntryCount = 0u;
 IOLock *gUbwcLock = nullptr;
 void ubwcLock() { if (gUbwcLock) IOLockLock(gUbwcLock); }
 void ubwcUnlock() { if (gUbwcLock) IOLockUnlock(gUbwcLock); }
+void ubwcRetainComp(void *comp) {
+    if (comp) static_cast<IOMemoryDescriptor *>(comp)->retain();
+}
+void ubwcReleaseComp(void *comp) {
+    if (comp) static_cast<IOMemoryDescriptor *>(comp)->release();
+}
 #else
-void ubwcLock() {}
-void ubwcUnlock() {}
+void *gHostUbwcCookie = nullptr;
+void (*gHostUbwcLock)(void *cookie) = nullptr;
+void (*gHostUbwcUnlock)(void *cookie) = nullptr;
+void (*gHostUbwcRetain)(void *cookie, void *comp_desc) = nullptr;
+void (*gHostUbwcRelease)(void *cookie, void *comp_desc) = nullptr;
+void ubwcLock() { if (gHostUbwcLock) gHostUbwcLock(gHostUbwcCookie); }
+void ubwcUnlock() { if (gHostUbwcUnlock) gHostUbwcUnlock(gHostUbwcCookie); }
+void ubwcRetainComp(void *comp) {
+    if (comp && gHostUbwcRetain) gHostUbwcRetain(gHostUbwcCookie, comp);
+}
+void ubwcReleaseComp(void *comp) {
+    if (comp && gHostUbwcRelease) gHostUbwcRelease(gHostUbwcCookie, comp);
+}
 #endif
 
 bool ubwcStoreEntry(uint64_t physical, void *compDesc, uint32_t totalBytes,
@@ -1316,7 +1333,6 @@ bool ubwcStoreEntry(uint64_t physical, void *compDesc, uint32_t totalBytes,
     if (!gUbwcLock) return false;
 #endif
     bool ok = false;
-    bool addedComp = false;
     ubwcLock();
     int emptyIdx = -1;
     bool matched = false;
@@ -1342,15 +1358,32 @@ bool ubwcStoreEntry(uint64_t physical, void *compDesc, uint32_t totalBytes,
     if (!matched && emptyIdx >= 0) {
         gUbwcEntries[emptyIdx] = {physical, compDesc, totalBytes, pixelOffset, pixelPitch, flagPitch, 1u};
         ++gUbwcEntryCount;
-        addedComp = (compDesc != nullptr);
+        /* Retain inside gUbwcLock (matching native_dpu_retain_ubwc_companion) so a concurrent
+         * native_adreno_clear_ubwc_by_anchor/companion cannot release before the registry's ref exists. */
+        if (compDesc) ubwcRetainComp(compDesc);
         ok = true;
     }
     ubwcUnlock();
-#ifndef QCOM_DPU9_FUXI_HOST_TEST
-    if (addedComp && compDesc) static_cast<IOMemoryDescriptor *>(compDesc)->retain();
-#endif
-    (void)addedComp;
     return ok;
+}
+
+bool ubwcCompanionMatches(uint64_t anchor_pa, const void *comp_desc, bool cur_active) {
+    if (!anchor_pa) return !cur_active;
+#ifndef QCOM_DPU9_FUXI_HOST_TEST
+    if (!gUbwcLock) return !cur_active;
+#endif
+    bool found = false;
+    const void *cur = nullptr;
+    ubwcLock();
+    for (const auto &e : gUbwcEntries) {
+        if (e.physical == anchor_pa) {
+            found = true;
+            cur = e.compDesc;
+            break;
+        }
+    }
+    ubwcUnlock();
+    return (found == cur_active) && (!found || cur == comp_desc);
 }
 
 } // namespace
@@ -1482,10 +1515,27 @@ void native_adreno_clear_ubwc_by_companion(void *companion_desc) {
         }
     }
     ubwcUnlock();
+    if (found) ubwcReleaseComp(companion_desc);
+    fuxiSyncUbwcDiag();
+}
+
+void native_adreno_clear_ubwc_by_anchor(uint64_t anchor_pa) {
+    if (!anchor_pa) return;
 #ifndef QCOM_DPU9_FUXI_HOST_TEST
-    if (found) static_cast<IOMemoryDescriptor *>(companion_desc)->release();
+    if (!gUbwcLock) return;
 #endif
-    (void)found;
+    void *detachedComp = nullptr;
+    ubwcLock();
+    for (auto &e : gUbwcEntries) {
+        if (e.physical == anchor_pa) {
+            detachedComp = e.compDesc;
+            e = {};
+            if (gUbwcEntryCount) --gUbwcEntryCount;
+            break;
+        }
+    }
+    ubwcUnlock();
+    if (detachedComp) ubwcReleaseComp(detachedComp);
     fuxiSyncUbwcDiag();
 }
 
@@ -1530,28 +1580,25 @@ bool native_dpu_retain_ubwc_companion(uint64_t anchor_pa, IOMemoryDescriptor **o
 }
 
 bool native_dpu_ubwc_companion_matches(uint64_t anchor_pa, const IOMemoryDescriptor *comp_desc, bool cur_active) {
-    if (!anchor_pa || !gUbwcLock) return !cur_active;
-    bool found = false;
-    const void *cur = nullptr;
-    ubwcLock();
-    for (const auto &e : gUbwcEntries) {
-        if (e.physical == anchor_pa) {
-            found = true;
-            cur = e.compDesc;
-            break;
-        }
-    }
-    ubwcUnlock();
-    return (found == cur_active) && (!found || cur == comp_desc);
+    return ubwcCompanionMatches(anchor_pa, comp_desc, cur_active);
 }
 #endif
 
 #ifdef QCOM_DPU9_FUXI_HOST_TEST
+bool native_dpu_ubwc_companion_matches(uint64_t anchor_pa, const void *comp_desc, bool cur_active) {
+    return ubwcCompanionMatches(anchor_pa, comp_desc, cur_active);
+}
+
 void qcom_dpu9_fuxi_host_reset(const qcom_dpu9_fuxi_host_io_t *io) {
     gFuxiDpu9 = {};
     memset(gUbwcEntries, 0, sizeof(gUbwcEntries));
     memset(gScanoutSlotPa, 0, sizeof(gScanoutSlotPa));
     gUbwcEntryCount = 0u;
+    gHostUbwcCookie = nullptr;
+    gHostUbwcLock = nullptr;
+    gHostUbwcUnlock = nullptr;
+    gHostUbwcRetain = nullptr;
+    gHostUbwcRelease = nullptr;
     if (io) {
         gFuxiDpu9.io = {
             io->cookie,
@@ -1579,6 +1626,18 @@ void qcom_dpu9_fuxi_host_set_dsi_lock(void (*lock_fn)(void *cookie),
     gFuxiDpu9.io.dsiLockCookie = cookie;
     gFuxiDpu9.io.dsiLock = lock_fn;
     gFuxiDpu9.io.dsiUnlock = unlock_fn;
+}
+
+void qcom_dpu9_fuxi_host_set_ubwc_hooks(void (*lock_fn)(void *cookie),
+                                        void (*unlock_fn)(void *cookie),
+                                        void (*retain_fn)(void *cookie, void *comp_desc),
+                                        void (*release_fn)(void *cookie, void *comp_desc),
+                                        void *cookie) {
+    gHostUbwcCookie = cookie;
+    gHostUbwcLock = lock_fn;
+    gHostUbwcUnlock = unlock_fn;
+    gHostUbwcRetain = retain_fn;
+    gHostUbwcRelease = release_fn;
 }
 
 bool qcom_dpu9_fuxi_host_ctl0_flush_pending(void *cookie) {

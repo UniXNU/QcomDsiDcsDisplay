@@ -887,6 +887,187 @@ void testFrameCounterVblankIrqWrapAndGating() {
     assert(ops->frameCounter(ops->context) == 0u);
 }
 
+struct MockUbwcCompanion {
+    uint32_t retains = 0u;
+    uint32_t releases = 0u;
+    int liveRefs = 1; /* caller's own baseline ref */
+};
+
+struct MockUbwcHooks {
+    int lockDepth = 0;
+    uint32_t lockCalls = 0u;
+    uint32_t unlockCalls = 0u;
+    uint32_t totalRetains = 0u;
+    uint32_t totalReleases = 0u;
+};
+
+static void cbUbwcLock(void *c) {
+    auto *h = static_cast<MockUbwcHooks *>(c);
+    assert(h->lockDepth == 0);
+    ++h->lockDepth;
+    ++h->lockCalls;
+}
+
+static void cbUbwcUnlock(void *c) {
+    auto *h = static_cast<MockUbwcHooks *>(c);
+    assert(h->lockDepth == 1);
+    --h->lockDepth;
+    ++h->unlockCalls;
+}
+
+static void cbUbwcRetain(void *c, void *comp) {
+    auto *h = static_cast<MockUbwcHooks *>(c);
+    /* Retain MUST run inside gUbwcLock so concurrent clear cannot release first. */
+    assert(h->lockDepth == 1);
+    auto *mc = static_cast<MockUbwcCompanion *>(comp);
+    assert(mc != nullptr && mc->liveRefs > 0);
+    ++mc->retains;
+    ++mc->liveRefs;
+    ++h->totalRetains;
+}
+
+static void cbUbwcRelease(void *c, void *comp) {
+    auto *h = static_cast<MockUbwcHooks *>(c);
+    /* Release MUST run OUTSIDE gUbwcLock (matching IOLock/IOMemoryDescriptor discipline). */
+    assert(h->lockDepth == 0);
+    auto *mc = static_cast<MockUbwcCompanion *>(comp);
+    assert(mc != nullptr && mc->liveRefs > 1); /* registry ref must exist; catches any double-release! */
+    ++mc->releases;
+    --mc->liveRefs;
+    ++h->totalReleases;
+}
+
+void testUbwcClearByAnchorAndRepair() {
+    MockDpuHw hw;
+    hw.seedBootState(true);
+    const auto io = makeIo(hw);
+    qcom_dpu9_fuxi_host_reset(&io);
+
+    MockUbwcHooks hooks;
+    qcom_dpu9_fuxi_host_set_ubwc_hooks(cbUbwcLock, cbUbwcUnlock, cbUbwcRetain, cbUbwcRelease, &hooks);
+
+    const uint64_t anchorPa = 0xCAFE0000ull;
+    const uint64_t otherAnchorPa = 0xBEEF0000ull;
+    const uint32_t metaOff1 = 4096u, metaPitch1 = 1024u, metaFlag1 = 64u;
+    const uint32_t metaTot1 = metaOff1 + 256u * metaPitch1;
+    const uint32_t metaOff2 = 8192u, metaPitch2 = 2048u, metaFlag2 = 128u;
+    const uint32_t metaTot2 = metaOff2 + 256u * metaPitch2;
+
+    MockUbwcCompanion comp1{};
+    MockUbwcCompanion comp2{};
+    MockUbwcCompanion compOther{};
+
+    /* 1. Pair (anchorPa, comp1): companion matches, gUbwcEntryCount == 1, comp1 retained once. */
+    assert(native_adreno_note_ubwc_companion(anchorPa, &comp1, metaTot1, metaOff1, metaPitch1, metaFlag1));
+    assert(native_dpu_ubwc_companion_matches(anchorPa, &comp1, true));
+    assert(!native_dpu_ubwc_companion_matches(anchorPa, &comp2, true));
+    assert(!native_dpu_ubwc_companion_matches(anchorPa, nullptr, false));
+    assert(native_dpu9_ubwc_diag[8] == 1u);
+    assert(comp1.retains == 1u && comp1.releases == 0u && comp1.liveRefs == 2);
+
+    /* Confirm stale pairing blocks re-pairing to comp2 BEFORE anchor clear (live ssh_diag_10 root cause). */
+    assert(!native_adreno_note_ubwc_companion(anchorPa, &comp2, metaTot2, metaOff2, metaPitch2, metaFlag2));
+    assert(native_dpu9_ubwc_diag[8] == 1u);
+    assert(comp2.retains == 0u && comp2.releases == 0u && comp2.liveRefs == 1);
+
+    /* 2. Rotated linear write calls native_adreno_clear_ubwc_by_anchor(anchorPa):
+     *    entry removed, companion_matches returns false for cur_active=true (and true for linear cur_active=false),
+     *    gUbwcEntryCount == 0, comp1 released exactly once outside gUbwcLock. */
+    native_adreno_clear_ubwc_by_anchor(anchorPa);
+    assert(!native_dpu_ubwc_companion_matches(anchorPa, &comp1, true));
+    assert(native_dpu_ubwc_companion_matches(anchorPa, nullptr, false));
+    assert(!native_dpu_query_ubwc_surface(anchorPa, nullptr, nullptr, nullptr, nullptr));
+    assert(native_dpu9_ubwc_diag[8] == 0u);
+    assert(comp1.retains == 1u && comp1.releases == 1u && comp1.liveRefs == 1);
+    assert(hooks.lockDepth == 0 && hooks.lockCalls == hooks.unlockCalls);
+
+    /* 3. Immediately re-pair (anchorPa, comp2) (< 5s Portrait -> Landscape -> Portrait return):
+     *    ubwcStoreEntry MUST succeed, gUbwcEntryCount == 1, matches comp2 with exact new metadata. */
+    assert(native_adreno_note_ubwc_companion(anchorPa, &comp2, metaTot2, metaOff2, metaPitch2, metaFlag2));
+    assert(native_dpu9_ubwc_diag[8] == 1u);
+    assert(native_dpu_ubwc_companion_matches(anchorPa, &comp2, true));
+    assert(!native_dpu_ubwc_companion_matches(anchorPa, &comp1, true));
+    assert(!native_dpu_ubwc_companion_matches(anchorPa, nullptr, false));
+    assert(comp2.retains == 1u && comp2.releases == 0u && comp2.liveRefs == 2);
+    uint32_t qTot = 0u, qOff = 0u, qPitch = 0u, qFlag = 0u;
+    assert(native_dpu_query_ubwc_surface(anchorPa, &qTot, &qOff, &qPitch, &qFlag));
+    assert(qTot == metaTot2 && qOff == metaOff2 && qPitch == metaPitch2 && qFlag == metaFlag2);
+
+    /* 4. Delayed freeBo(comp1) 5s later calls native_adreno_clear_ubwc_by_companion(&comp1):
+     *    MUST be an idempotent no-op — comp2 stays intact, gUbwcEntryCount == 1, ZERO double-release! */
+    native_adreno_clear_ubwc_by_companion(&comp1);
+    assert(native_dpu_ubwc_companion_matches(anchorPa, &comp2, true));
+    assert(native_dpu9_ubwc_diag[8] == 1u);
+    assert(comp1.retains == 1u && comp1.releases == 1u && comp1.liveRefs == 1);
+    assert(comp2.retains == 1u && comp2.releases == 0u && comp2.liveRefs == 2);
+    assert(native_dpu_query_ubwc_surface(anchorPa, &qTot, &qOff, &qPitch, &qFlag));
+    assert(qTot == metaTot2 && qOff == metaOff2 && qPitch == metaPitch2 && qFlag == metaFlag2);
+
+    /* 5. Edge cases: anchor_pa == 0, non-existent anchor, multi-entry isolation, double-clear. */
+    assert(native_adreno_note_ubwc_companion(otherAnchorPa, &compOther, metaTot1, metaOff1, metaPitch1, metaFlag1));
+    assert(native_dpu9_ubwc_diag[8] == 2u);
+
+    const uint32_t locksBeforeZero = hooks.lockCalls;
+    native_adreno_clear_ubwc_by_anchor(0ull);
+    assert(hooks.lockCalls == locksBeforeZero); /* returns immediately without locking */
+    assert(native_dpu9_ubwc_diag[8] == 2u);
+
+    native_adreno_clear_ubwc_by_anchor(0xDEAD0000ull); /* non-existent anchor */
+    assert(native_dpu9_ubwc_diag[8] == 2u);
+    assert(native_dpu_ubwc_companion_matches(anchorPa, &comp2, true));
+    assert(native_dpu_ubwc_companion_matches(otherAnchorPa, &compOther, true));
+    assert(comp2.releases == 0u && compOther.releases == 0u);
+
+    /* Clearing anchorPa leaves otherAnchorPa completely untouched; double-clear is a safe no-op. */
+    native_adreno_clear_ubwc_by_anchor(anchorPa);
+    assert(native_dpu9_ubwc_diag[8] == 1u);
+    assert(!native_dpu_ubwc_companion_matches(anchorPa, &comp2, true));
+    assert(native_dpu_ubwc_companion_matches(otherAnchorPa, &compOther, true));
+    assert(comp2.retains == 1u && comp2.releases == 1u && comp2.liveRefs == 1);
+    assert(compOther.retains == 1u && compOther.releases == 0u && compOther.liveRefs == 2);
+
+    native_adreno_clear_ubwc_by_anchor(anchorPa); /* second clear of same anchor */
+    assert(native_dpu9_ubwc_diag[8] == 1u);
+    assert(comp2.releases == 1u && comp2.liveRefs == 1);
+    assert(native_dpu_ubwc_companion_matches(otherAnchorPa, &compOther, true));
+
+    /* Clean up otherAnchorPa twice (once clears, second does not underflow count or double-release). */
+    native_adreno_clear_ubwc_by_anchor(otherAnchorPa);
+    assert(native_dpu9_ubwc_diag[8] == 0u);
+    assert(compOther.retains == 1u && compOther.releases == 1u && compOther.liveRefs == 1);
+    native_adreno_clear_ubwc_by_anchor(otherAnchorPa);
+    assert(native_dpu9_ubwc_diag[8] == 0u);
+    assert(compOther.releases == 1u && compOther.liveRefs == 1);
+
+    /* 6. Re-pairing the SAME companion comp1 after anchor clear succeeds with balanced refcounts. */
+    assert(native_adreno_note_ubwc_companion(anchorPa, &comp1, metaTot1, metaOff1, metaPitch1, metaFlag1));
+    assert(native_dpu9_ubwc_diag[8] == 1u);
+    assert(native_dpu_ubwc_companion_matches(anchorPa, &comp1, true));
+    assert(comp1.retains == 2u && comp1.releases == 1u && comp1.liveRefs == 2);
+    native_adreno_clear_ubwc_by_companion(&comp1);
+    assert(native_dpu9_ubwc_diag[8] == 0u);
+    assert(comp1.retains == 2u && comp1.releases == 2u && comp1.liveRefs == 1);
+
+    /* 7. Direct UBWC surface (compDesc == nullptr, users == 2) cleared by anchor:
+     *    clears slot, decrements count to 0, zero companion releases, later clear_ubwc_surface is a no-op. */
+    const uint64_t directPa = 0xFACE0000ull;
+    const uint32_t relBeforeDirect = hooks.totalReleases;
+    assert(native_adreno_note_ubwc_surface(directPa, metaTot1, metaOff1, metaPitch1, metaFlag1));
+    assert(native_adreno_note_ubwc_surface(directPa, metaTot1, metaOff1, metaPitch1, metaFlag1));
+    assert(native_dpu9_ubwc_diag[8] == 1u);
+    assert(native_dpu_ubwc_companion_matches(directPa, nullptr, true));
+    native_adreno_clear_ubwc_by_anchor(directPa);
+    assert(native_dpu9_ubwc_diag[8] == 0u);
+    assert(!native_dpu_ubwc_companion_matches(directPa, nullptr, true));
+    assert(hooks.totalReleases == relBeforeDirect);
+    native_adreno_clear_ubwc_surface(directPa);
+    assert(native_dpu9_ubwc_diag[8] == 0u);
+    assert(hooks.totalReleases == relBeforeDirect);
+
+    assert(hooks.lockDepth == 0 && hooks.lockCalls == hooks.unlockCalls);
+    assert(hooks.totalRetains == hooks.totalReleases);
+}
+
 int main() {
     testV2OpsAndDefaults();
     testRec1Ext4LmBlendAndQosSnapshot();
@@ -897,6 +1078,7 @@ int main() {
     testKickoffCtl0SerializationHookAndFlushPending();
     testTwoLayerVideoAndBgraOverlay();
     testFrameCounterVblankIrqWrapAndGating();
-    std::puts("PASS: test_dpu9_fuxi_scanout (all 13 DPU 9.0 + RD_PTR VBlank frameCounter + 2-layer video/BGRA + DSI0 kickoff serialization suites passed)");
+    testUbwcClearByAnchorAndRepair();
+    std::puts("PASS: test_dpu9_fuxi_scanout (all 14 DPU 9.0 + RD_PTR VBlank frameCounter + UBWC anchor unpair + 2-layer video/BGRA + DSI0 kickoff serialization suites passed)");
     return 0;
 }
