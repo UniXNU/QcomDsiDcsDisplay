@@ -967,6 +967,130 @@ static void test_wake_need_on_guard(void)
     assert(!qcom_dsi_backlight_wake_cleared_need_on(QCOM_DSI_ERR_MDP_BUSY, false, false));
 }
 
+static void test_corebrightness_q16_properties_and_marketing_table(void)
+{
+    /* Verify V57AP / CoreBrightness Q16.16 fixed-point nits constants & Aurora float32 bits. */
+    assert(QCOM_DSI_BL_MIN_NITS == 2u);
+    assert(QCOM_DSI_BL_MID_NITS == 140u);
+    assert(QCOM_DSI_BL_NORMAL_MAX_NITS == 500u);
+    assert(QCOM_DSI_BL_MAX_NITS == 1200u);
+    assert(QCOM_DSI_BL_MIN_NITS_Q16 == 131072);
+    assert(QCOM_DSI_BL_MID_NITS_Q16 == 9175040);
+    assert(QCOM_DSI_BL_NORMAL_MAX_NITS_Q16 == 32768000);
+    assert(QCOM_DSI_BL_MAX_NITS_Q16 == 78643200);
+
+    float fval = 0.0f;
+    uint32_t bits = QCOM_DSI_BL_AURORA_MAX_NITS_F32;
+    memcpy(&fval, &bits, sizeof(fval));
+    assert(fval == 1200.0f);
+    bits = QCOM_DSI_BL_AURORA_ENTER_LUX_F32;
+    memcpy(&fval, &bits, sizeof(fval));
+    assert(fval == 6001.0f);
+    bits = QCOM_DSI_BL_AURORA_EXIT_LUX_F32;
+    memcpy(&fval, &bits, sizeof(fval));
+    assert(fval == 5000.0f);
+    bits = QCOM_DSI_BL_AURORA_SAT_LUX_F32;
+    memcpy(&fval, &bits, sizeof(fval));
+    assert(fval == 24000.0f);
+    bits = QCOM_DSI_BL_AURORA_RAMP_UP_F32;
+    memcpy(&fval, &bits, sizeof(fval));
+    assert(fval == 2.0f);
+
+    /* Marketing table: 101 Q16.16 entries (404 bytes), exact endpoints + pivot at index 50. */
+    int32_t table[QCOM_DSI_BL_MARKETING_TABLE_COUNT];
+    assert(!qcom_dsi_backlight_fill_marketing_table(NULL, QCOM_DSI_BL_MARKETING_TABLE_COUNT));
+    assert(!qcom_dsi_backlight_fill_marketing_table(table, 3u));
+    assert(sizeof(table) == 404u);
+    assert(qcom_dsi_backlight_fill_marketing_table(table, QCOM_DSI_BL_MARKETING_TABLE_COUNT));
+    assert(table[0] == QCOM_DSI_BL_MIN_NITS_Q16);
+    assert(table[QCOM_DSI_BL_MARKETING_MID_INDEX] == QCOM_DSI_BL_MID_NITS_Q16);
+    assert(table[QCOM_DSI_BL_MARKETING_TABLE_COUNT - 1u] == QCOM_DSI_BL_MAX_NITS_Q16);
+
+    /* Strictly monotonic across all 101 entries and safely indexable at CBSliderMappingLUT 7/8/9. */
+    assert(table[7] < table[8] && table[8] < table[9]);
+    for (size_t i = 1u; i < QCOM_DSI_BL_MARKETING_TABLE_COUNT; ++i) {
+        assert(table[i] > table[i - 1u]);
+    }
+}
+
+static void test_millinits_clamping_and_hbm_roundtrip(void)
+{
+    /* DBV == 0 is off; lit DBV [1..MIN_DBV] MUST clamp to minMilli=2000 (never 651 < 2000!). */
+    assert(qcom_dsi_backlight_millinits_for_dbv(0u, QCOM_E6_BL_HBM_MAX_DBV) == 0u);
+    for (uint32_t d = 1u; d <= QCOM_E6_BL_MIN_DBV; ++d) {
+        assert(qcom_dsi_backlight_millinits_for_dbv(d, QCOM_E6_BL_HBM_MAX_DBV) == QCOM_DSI_BL_MIN_NITS * 1000u);
+    }
+
+    /* Exact Samsung E6 MiCode breakpoints: 0x004=2 nit, 0x7ff=500 nit SDR, 0xbff=850 nit, 0xfff=1200 nit HBM. */
+    assert(qcom_dsi_backlight_millinits_for_dbv(QCOM_E6_BL_MIN_DBV, QCOM_E6_BL_HBM_MAX_DBV) == 2000u);
+    assert(qcom_dsi_backlight_millinits_for_dbv(QCOM_E6_BL_NORMAL_MAX_DBV, QCOM_E6_BL_HBM_MAX_DBV) == 500000u);
+    assert(qcom_dsi_backlight_millinits_for_dbv(QCOM_E6_BL_EXTENDED_MAX_DBV, QCOM_E6_BL_HBM_MAX_DBV) == 850000u);
+    assert(qcom_dsi_backlight_millinits_for_dbv(QCOM_E6_BL_HBM_MAX_DBV, QCOM_E6_BL_HBM_MAX_DBV) == 1200000u);
+    assert(qcom_dsi_backlight_millinits_for_dbv(0xffffu, QCOM_E6_BL_HBM_MAX_DBV) == 1200000u);
+
+    /* Exact inverse mapping into normal SDR + HBM DBV ranges. */
+    assert(qcom_dsi_backlight_dbv_for_nits(INT32_MIN, QCOM_E6_BL_HBM_MAX_DBV) == 0u);
+    assert(qcom_dsi_backlight_dbv_for_nits(0, QCOM_E6_BL_HBM_MAX_DBV) == 0u);
+    assert(qcom_dsi_backlight_dbv_for_nits(1, QCOM_E6_BL_HBM_MAX_DBV) == QCOM_E6_BL_MIN_DBV);
+    assert(qcom_dsi_backlight_dbv_for_nits(QCOM_DSI_BL_MIN_NITS_Q16, QCOM_E6_BL_HBM_MAX_DBV) == QCOM_E6_BL_MIN_DBV);
+    assert(qcom_dsi_backlight_dbv_for_nits(QCOM_DSI_BL_NORMAL_MAX_NITS_Q16, QCOM_E6_BL_HBM_MAX_DBV) == QCOM_E6_BL_NORMAL_MAX_DBV);
+    assert(qcom_dsi_backlight_dbv_for_nits(QCOM_DSI_BL_NITS_TO_Q16(850u), QCOM_E6_BL_HBM_MAX_DBV) == QCOM_E6_BL_EXTENDED_MAX_DBV);
+    assert(qcom_dsi_backlight_dbv_for_nits(QCOM_DSI_BL_MAX_NITS_Q16, QCOM_E6_BL_HBM_MAX_DBV) == QCOM_E6_BL_HBM_MAX_DBV);
+    assert(qcom_dsi_backlight_dbv_for_nits(INT32_MAX, QCOM_E6_BL_HBM_MAX_DBV) == QCOM_E6_BL_HBM_MAX_DBV);
+
+    /* Full round-trip monotonicity & <= 0.25 nit quantization accuracy across [2..1200] nits. */
+    uint32_t prev_dbv = QCOM_E6_BL_MIN_DBV;
+    for (uint32_t nits = QCOM_DSI_BL_MIN_NITS; nits <= QCOM_DSI_BL_MAX_NITS; ++nits) {
+        const uint32_t dbv = qcom_dsi_backlight_dbv_for_nits(QCOM_DSI_BL_NITS_TO_Q16(nits), QCOM_E6_BL_HBM_MAX_DBV);
+        assert(dbv >= prev_dbv && dbv <= QCOM_E6_BL_HBM_MAX_DBV);
+        const uint32_t mnits = qcom_dsi_backlight_millinits_for_dbv(dbv, QCOM_E6_BL_HBM_MAX_DBV);
+        assert(mnits >= QCOM_DSI_BL_MIN_NITS * 1000u && mnits <= QCOM_DSI_BL_MAX_NITS * 1000u);
+        const uint32_t target = nits * 1000u;
+        const uint32_t err = mnits > target ? (mnits - target) : (target - mnits);
+        assert(err <= 250u); /* <= 0.25 nits (within half a DBV LSB across normal + HBM!) */
+        prev_dbv = dbv;
+    }
+
+    /* Full DBV-space monotonicity across [4..4095]. */
+    uint32_t prev_mnits = 0u;
+    for (uint32_t dbv = QCOM_E6_BL_MIN_DBV; dbv <= QCOM_E6_BL_HBM_MAX_DBV; ++dbv) {
+        const uint32_t mnits = qcom_dsi_backlight_millinits_for_dbv(dbv, QCOM_E6_BL_HBM_MAX_DBV);
+        assert(mnits > prev_mnits);
+        prev_mnits = mnits;
+    }
+}
+
+static void test_nits_cap_and_iomfb_level_mapping(void)
+{
+    /* brightness-nits-cap clamping matches V57AP [lMinPanel, lMaxPanel]. */
+    assert(qcom_dsi_backlight_clamp_nits_cap(INT32_MIN) == QCOM_DSI_BL_MIN_NITS_Q16);
+    assert(qcom_dsi_backlight_clamp_nits_cap(0) == QCOM_DSI_BL_MIN_NITS_Q16);
+    assert(qcom_dsi_backlight_clamp_nits_cap(QCOM_DSI_BL_NITS_TO_Q16(400u)) == QCOM_DSI_BL_NITS_TO_Q16(400u));
+    assert(qcom_dsi_backlight_clamp_nits_cap(QCOM_DSI_BL_NITS_TO_Q16(2000u)) == QCOM_DSI_BL_MAX_NITS_Q16);
+    assert(qcom_dsi_backlight_clamp_nits_cap(INT32_MAX) == QCOM_DSI_BL_MAX_NITS_Q16);
+
+    /* Applying nits cap preserves off (<=0) and caps HBM requests cleanly. */
+    assert(qcom_dsi_backlight_apply_nits_cap(0, QCOM_DSI_BL_NITS_TO_Q16(400u)) == 0);
+    assert(qcom_dsi_backlight_apply_nits_cap(-100, QCOM_DSI_BL_NITS_TO_Q16(400u)) == 0);
+    assert(qcom_dsi_backlight_apply_nits_cap(QCOM_DSI_BL_NITS_TO_Q16(140u), QCOM_DSI_BL_NITS_TO_Q16(400u)) ==
+           QCOM_DSI_BL_NITS_TO_Q16(140u));
+    assert(qcom_dsi_backlight_apply_nits_cap(QCOM_DSI_BL_MAX_NITS_Q16, QCOM_DSI_BL_NITS_TO_Q16(500u)) ==
+           QCOM_DSI_BL_NORMAL_MAX_NITS_Q16);
+
+    /* IOMFBBrightnessLevel: <=0 off, 1..65536 normalized slider, >65536 Q16.16 nits (including HBM). */
+    assert(qcom_dsi_backlight_dbv_for_level(0, QCOM_DSI_BL_MAX_NITS_Q16, QCOM_E6_BL_HBM_MAX_DBV) == 0u);
+    assert(qcom_dsi_backlight_dbv_for_level(65536, QCOM_DSI_BL_MAX_NITS_Q16, QCOM_E6_BL_HBM_MAX_DBV) ==
+           QCOM_E6_BL_HBM_MAX_DBV);
+    assert(qcom_dsi_backlight_dbv_for_level(65536, QCOM_DSI_BL_NORMAL_MAX_NITS_Q16, QCOM_E6_BL_HBM_MAX_DBV) ==
+           QCOM_E6_BL_NORMAL_MAX_DBV);
+    assert(qcom_dsi_backlight_dbv_for_level(QCOM_DSI_BL_MIN_NITS_Q16, QCOM_DSI_BL_MAX_NITS_Q16, QCOM_E6_BL_HBM_MAX_DBV) ==
+           QCOM_E6_BL_MIN_DBV);
+    assert(qcom_dsi_backlight_dbv_for_level(QCOM_DSI_BL_MAX_NITS_Q16, QCOM_DSI_BL_MAX_NITS_Q16, QCOM_E6_BL_HBM_MAX_DBV) ==
+           QCOM_E6_BL_HBM_MAX_DBV);
+    assert(qcom_dsi_backlight_dbv_for_level(QCOM_DSI_BL_MAX_NITS_Q16, QCOM_DSI_BL_NITS_TO_Q16(850u), QCOM_E6_BL_HBM_MAX_DBV) ==
+           QCOM_E6_BL_EXTENDED_MAX_DBV);
+}
+
 int main(void)
 {
     test_page_alignment();
@@ -985,6 +1109,9 @@ int main(void)
     test_partial_wake_failure_and_retry_recovery();
     test_backlight_wake_dbv_preserves_lit_brightness();
     test_wake_need_on_guard();
-    printf("PASS: test_dsi_dcs_120hz (all 16 test suites passed)\n");
+    test_corebrightness_q16_properties_and_marketing_table();
+    test_millinits_clamping_and_hbm_roundtrip();
+    test_nits_cap_and_iomfb_level_mapping();
+    printf("PASS: test_dsi_dcs_120hz (all 19 test suites passed)\n");
     return 0;
 }

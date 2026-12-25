@@ -327,7 +327,7 @@ qcom_samsung_e6_panel_t *qcom_e6_kernel_panel(void)
         __asm__ volatile("yield" ::: "memory");
     }
     if (__atomic_load_n(&g_e6_kernel_panel_ready, __ATOMIC_RELAXED) == 0u) {
-        qcom_e6_panel_init(&g_e6_kernel_panel, dma, QCOM_E6_BL_EXTENDED_MAX_DBV);
+        qcom_e6_panel_init(&g_e6_kernel_panel, dma, QCOM_E6_BL_HBM_MAX_DBV);
         __atomic_store_n(&g_e6_kernel_panel_ready, 1u, __ATOMIC_RELEASE);
     }
     __atomic_store_n(&init_lock, 0u, __ATOMIC_RELEASE);

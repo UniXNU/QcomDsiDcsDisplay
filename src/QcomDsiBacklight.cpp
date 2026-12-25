@@ -4,6 +4,17 @@
 #include "QcomDsiBacklight.h"
 #include "QcomDpu9CmdVblank.h"
 
+static uint32_t sanitize_bl_max_dbv(uint32_t max_dbv)
+{
+    if (max_dbv < QCOM_E6_BL_MIN_DBV) {
+        return QCOM_E6_BL_NORMAL_MAX_DBV;
+    }
+    if (max_dbv > QCOM_E6_BL_HBM_MAX_DBV) {
+        return QCOM_E6_BL_HBM_MAX_DBV;
+    }
+    return max_dbv;
+}
+
 extern "C" {
 volatile int32_t native_backlight_stats[16];
 
@@ -12,17 +23,112 @@ uint32_t qcom_dsi_backlight_dbv_for_nits(int32_t nits_q16, uint32_t max_dbv)
     if (nits_q16 <= 0) {
         return 0u;
     }
-    const int64_t min_fixed = (int64_t)QCOM_DSI_BL_MIN_NITS << 16;
-    const int64_t max_fixed = (int64_t)QCOM_DSI_BL_MAX_NITS << 16;
-    if (nits_q16 <= min_fixed) {
+    const uint32_t ceiling = sanitize_bl_max_dbv(max_dbv);
+    if (nits_q16 <= QCOM_DSI_BL_MIN_NITS_Q16) {
         return QCOM_E6_BL_MIN_DBV;
     }
-    if (nits_q16 >= max_fixed) {
-        return qcom_e6_brightness_to_dbv(QCOM_E6_BL_NORM_MAX, max_dbv);
+    uint32_t dbv;
+    if (nits_q16 <= QCOM_DSI_BL_NORMAL_MAX_NITS_Q16) {
+        const uint64_t span_nits = (uint64_t)(QCOM_DSI_BL_NORMAL_MAX_NITS_Q16 - QCOM_DSI_BL_MIN_NITS_Q16);
+        const uint64_t span_dbv = QCOM_E6_BL_NORMAL_MAX_DBV - QCOM_E6_BL_MIN_DBV;
+        const uint64_t delta = (uint64_t)(nits_q16 - QCOM_DSI_BL_MIN_NITS_Q16);
+        dbv = QCOM_E6_BL_MIN_DBV + (uint32_t)((delta * span_dbv + (span_nits / 2ull)) / span_nits);
+    } else if (nits_q16 >= QCOM_DSI_BL_MAX_NITS_Q16) {
+        dbv = QCOM_E6_BL_HBM_MAX_DBV;
+    } else {
+        const uint64_t span_nits = (uint64_t)(QCOM_DSI_BL_MAX_NITS_Q16 - QCOM_DSI_BL_NORMAL_MAX_NITS_Q16);
+        const uint64_t span_dbv = QCOM_E6_BL_HBM_MAX_DBV - QCOM_E6_BL_NORMAL_MAX_DBV;
+        const uint64_t delta = (uint64_t)(nits_q16 - QCOM_DSI_BL_NORMAL_MAX_NITS_Q16);
+        dbv = QCOM_E6_BL_NORMAL_MAX_DBV + (uint32_t)((delta * span_dbv + (span_nits / 2ull)) / span_nits);
     }
-    const uint32_t norm = (uint32_t)(((uint64_t)(nits_q16 - min_fixed) * QCOM_E6_BL_NORM_MAX) /
-                                     (uint64_t)(max_fixed - min_fixed));
-    return qcom_e6_brightness_to_dbv(norm ? norm : 1u, max_dbv);
+    if (dbv < QCOM_E6_BL_MIN_DBV) {
+        return QCOM_E6_BL_MIN_DBV;
+    }
+    return dbv > ceiling ? ceiling : dbv;
+}
+
+uint32_t qcom_dsi_backlight_millinits_for_dbv(uint32_t dbv, uint32_t max_dbv)
+{
+    if (dbv == 0u) {
+        return 0u;
+    }
+    const uint32_t ceiling = sanitize_bl_max_dbv(max_dbv);
+    if (dbv < QCOM_E6_BL_MIN_DBV) {
+        dbv = QCOM_E6_BL_MIN_DBV;
+    } else if (dbv > ceiling) {
+        dbv = ceiling;
+    }
+    if (dbv <= QCOM_E6_BL_NORMAL_MAX_DBV) {
+        const uint64_t span_dbv = QCOM_E6_BL_NORMAL_MAX_DBV - QCOM_E6_BL_MIN_DBV;
+        const uint64_t span_mnits = (uint64_t)(QCOM_DSI_BL_NORMAL_MAX_NITS - QCOM_DSI_BL_MIN_NITS) * 1000ull;
+        return QCOM_DSI_BL_MIN_NITS * 1000u +
+               (uint32_t)(((uint64_t)(dbv - QCOM_E6_BL_MIN_DBV) * span_mnits + (span_dbv / 2ull)) / span_dbv);
+    }
+    const uint64_t span_dbv = QCOM_E6_BL_HBM_MAX_DBV - QCOM_E6_BL_NORMAL_MAX_DBV;
+    const uint64_t span_mnits = (uint64_t)(QCOM_DSI_BL_MAX_NITS - QCOM_DSI_BL_NORMAL_MAX_NITS) * 1000ull;
+    return QCOM_DSI_BL_NORMAL_MAX_NITS * 1000u +
+           (uint32_t)(((uint64_t)(dbv - QCOM_E6_BL_NORMAL_MAX_DBV) * span_mnits + (span_dbv / 2ull)) / span_dbv);
+}
+
+int32_t qcom_dsi_backlight_clamp_nits_cap(int32_t cap_q16)
+{
+    if (cap_q16 < QCOM_DSI_BL_MIN_NITS_Q16) {
+        return QCOM_DSI_BL_MIN_NITS_Q16;
+    }
+    if (cap_q16 > QCOM_DSI_BL_MAX_NITS_Q16) {
+        return QCOM_DSI_BL_MAX_NITS_Q16;
+    }
+    return cap_q16;
+}
+
+int32_t qcom_dsi_backlight_apply_nits_cap(int32_t nits_q16, int32_t cap_q16)
+{
+    if (nits_q16 <= 0) {
+        return 0;
+    }
+    const int32_t clamped_cap = qcom_dsi_backlight_clamp_nits_cap(cap_q16);
+    return nits_q16 > clamped_cap ? clamped_cap : nits_q16;
+}
+
+uint32_t qcom_dsi_backlight_dbv_for_level(int32_t level_q16, int32_t cap_q16, uint32_t max_dbv)
+{
+    if (level_q16 <= 0) {
+        return 0u;
+    }
+    const uint32_t cap_dbv = qcom_dsi_backlight_dbv_for_nits(qcom_dsi_backlight_clamp_nits_cap(cap_q16), max_dbv);
+    if (level_q16 <= 65536) {
+        const uint32_t slider = (level_q16 >= 65535) ? 65535u : (uint32_t)level_q16;
+        const uint32_t dbv = qcom_e6_slider_to_dbv(slider, max_dbv);
+        return dbv > cap_dbv ? cap_dbv : dbv;
+    }
+    return qcom_dsi_backlight_dbv_for_nits(qcom_dsi_backlight_apply_nits_cap(level_q16, cap_q16), max_dbv);
+}
+
+bool qcom_dsi_backlight_fill_marketing_table(int32_t *out, size_t count)
+{
+    if (!out || count != QCOM_DSI_BL_MARKETING_TABLE_COUNT) {
+        return false;
+    }
+    const uint64_t lmin = (uint64_t)QCOM_DSI_BL_MIN_NITS_Q16;
+    const uint64_t lmid = (uint64_t)QCOM_DSI_BL_MID_NITS_Q16;
+    const uint64_t lmax = (uint64_t)QCOM_DSI_BL_MAX_NITS_Q16;
+    const uint64_t lo_span = lmid - lmin;
+    const uint64_t hi_span = lmax - lmid;
+
+    /* 0..50%: perceptual cubic (0.06u + 0.30u^2 + 0.64u^3) over u = i/50, exact at i=0 and i=50.
+     * 50..100%: C1-matched convex quadratic (0.34v + 0.66v^2) over v = (i-50)/50, exact at i=100. */
+    for (uint64_t i = 0u; i <= QCOM_DSI_BL_MARKETING_MID_INDEX; ++i) {
+        const uint64_t num = 6ull * i * 2500ull + 30ull * i * i * 50ull + 64ull * i * i * i;
+        const uint64_t den = 12500000ull; /* 100 * 50^3 */
+        out[i] = (int32_t)(lmin + (lo_span * num + (den / 2ull)) / den);
+    }
+    for (uint64_t i = QCOM_DSI_BL_MARKETING_MID_INDEX + 1u; i < QCOM_DSI_BL_MARKETING_TABLE_COUNT; ++i) {
+        const uint64_t j = i - QCOM_DSI_BL_MARKETING_MID_INDEX;
+        const uint64_t num = 34ull * 50ull * j + 66ull * j * j;
+        const uint64_t den = 250000ull; /* 100 * 50^2 */
+        out[i] = (int32_t)(lmid + (hi_span * num + (den / 2ull)) / den);
+    }
+    return true;
 }
 
 bool qcom_dsi_backlight_should_record_lit(uint32_t goal, bool slider_authoritative)
@@ -88,10 +194,11 @@ void qcom_dsi_backlight_static_init(void) __asm__("__GLOBAL__sub_I_QcomDsiBackli
 
 namespace {
 
-constexpr uint32_t kMaxDbv = QCOM_E6_BL_EXTENDED_MAX_DBV;
+constexpr uint32_t kMaxDbv = QCOM_E6_BL_HBM_MAX_DBV;
 constexpr uint32_t kMinDbv = QCOM_E6_BL_MIN_DBV;
 
 volatile uint32_t gLastLit = QCOM_E6_BL_DEFAULT_DBV;
+volatile int32_t gNitsCapQ16 = QCOM_DSI_BL_MAX_NITS_Q16;
 volatile bool gDisplayPowered = true;
 volatile uint64_t gDisplayOnTs = 0u;
 volatile bool gSliderAuthoritative = false;
@@ -121,6 +228,11 @@ void syncDmaStats(const qcom_samsung_e6_panel_t *panel) {
 
 uint32_t applyPolicyScale(uint32_t dbv) {
     if (dbv < kMinDbv) return dbv;
+    const int32_t capQ16 = __atomic_load_n(&gNitsCapQ16, __ATOMIC_ACQUIRE);
+    if (capQ16 < QCOM_DSI_BL_MAX_NITS_Q16) {
+        const uint32_t capDbv = qcom_dsi_backlight_dbv_for_nits(capQ16, kMaxDbv);
+        if (dbv > capDbv) dbv = capDbv;
+    }
     if (&sheng_backlight_lpm_scale) {
         const uint32_t scaled = sheng_backlight_lpm_scale(dbv);
         return scaled < kMinDbv ? kMinDbv : (scaled > kMaxDbv ? kMaxDbv : scaled);
@@ -368,16 +480,30 @@ class QcomDsiBacklight : public IOService {
         }
     }
 
+    void setDataProp(const char *key, const void *bytes, unsigned len) {
+        if (OSData *data = OSData::withBytes(bytes, len)) {
+            setProperty(key, data);
+            data->release();
+        }
+    }
+
     void publish(uint32_t value) {
+        const uint32_t clampedDbv = (value == 0u) ? 0u
+            : (value < kMinDbv ? kMinDbv : (value > kMaxDbv ? kMaxDbv : value));
+        const uint32_t minMilliVal = QCOM_DSI_BL_MIN_NITS * 1000u;
+        const uint32_t maxMilliVal = qcom_dsi_backlight_millinits_for_dbv(kMaxDbv, kMaxDbv);
+        const uint32_t curMilliVal = qcom_dsi_backlight_millinits_for_dbv(clampedDbv, kMaxDbv);
+        const uint32_t curNitsVal = (curMilliVal + 500u) / 1000u;
+
         OSDictionary *brightness = OSDictionary::withCapacity(3);
-        OSDictionary *milliNits = OSDictionary::withCapacity(3);
+        OSDictionary *milliNits = OSDictionary::withCapacity(4);
         OSDictionary *parameters = OSDictionary::withCapacity(2);
         OSNumber *min = OSNumber::withNumber(0ULL, 32);
         OSNumber *max = OSNumber::withNumber(kMaxDbv, 32);
-        OSNumber *current = OSNumber::withNumber(value, 32);
-        OSNumber *minMilli = OSNumber::withNumber(QCOM_DSI_BL_MIN_NITS * 1000ULL, 32);
-        OSNumber *maxMilli = OSNumber::withNumber(QCOM_DSI_BL_MAX_NITS * 1000ULL, 32);
-        OSNumber *currentMilli = OSNumber::withNumber((uint64_t)value * QCOM_DSI_BL_MAX_NITS * 1000ULL / kMaxDbv, 32);
+        OSNumber *current = OSNumber::withNumber(clampedDbv, 32);
+        OSNumber *minMilli = OSNumber::withNumber(minMilliVal, 32);
+        OSNumber *maxMilli = OSNumber::withNumber(maxMilliVal, 32);
+        OSNumber *currentMilli = OSNumber::withNumber(curMilliVal, 32);
         if (brightness && milliNits && parameters && min && max && current && minMilli && maxMilli && currentMilli) {
             brightness->setObject("min", min);
             brightness->setObject("max", max);
@@ -385,9 +511,14 @@ class QcomDsiBacklight : public IOService {
             milliNits->setObject("min", minMilli);
             milliNits->setObject("max", maxMilli);
             milliNits->setObject("value", currentMilli);
+            milliNits->setObject("uncalMilliNits", currentMilli);
             parameters->setObject("brightness", brightness);
             parameters->setObject("BrightnessMilliNits", milliNits);
             setProperty("IODisplayParameters", parameters);
+        }
+        if (OSNumber *nitsNum = OSNumber::withNumber(curNitsVal, 32)) {
+            setProperty("CurrentNits", nitsNum);
+            nitsNum->release();
         }
         OSSafeReleaseNULL(min);
         OSSafeReleaseNULL(max);
@@ -401,29 +532,63 @@ class QcomDsiBacklight : public IOService {
     }
 
     void publishCalibration() {
-        const int32_t table[] = {
-            (int32_t)(QCOM_DSI_BL_MIN_NITS << 16),
-            (int32_t)(QCOM_DSI_BL_MID_NITS << 16),
-            (int32_t)(QCOM_DSI_BL_MAX_NITS << 16),
+        int32_t table[QCOM_DSI_BL_MARKETING_TABLE_COUNT];
+        if (qcom_dsi_backlight_fill_marketing_table(table, QCOM_DSI_BL_MARKETING_TABLE_COUNT)) {
+            setDataProp("backlight-marketing-table", table, (unsigned)sizeof(table));
+        }
+
+        /* V57AP / BCAppleBacklightBrtControl product calibration: all 4-byte LE Q16.16 OSData. */
+        const int32_t lMinQ16 = QCOM_DSI_BL_MIN_NITS_Q16;
+        const int32_t lMidQ16 = QCOM_DSI_BL_MID_NITS_Q16;
+        const int32_t lMaxQ16 = QCOM_DSI_BL_MAX_NITS_Q16;
+        const int32_t userMaxQ16 = QCOM_DSI_BL_NORMAL_MAX_NITS_Q16;
+        setDataProp("LminProduct", &lMinQ16, sizeof(lMinQ16));
+        setDataProp("LmidProduct", &lMidQ16, sizeof(lMidQ16));
+        setDataProp("LmaxProduct", &lMaxQ16, sizeof(lMaxQ16));
+        setDataProp("user-accessible-max-nits", &userMaxQ16, sizeof(userMaxQ16));
+        setDataProp("edr-max-nits", &lMaxQ16, sizeof(lMaxQ16));
+
+        /* Hardware metadata & AAB 3-segment curve anchors (4-byte LE uint32 OSData). */
+        const struct { const char *key; uint32_t val; } u32Props[] = {
+            {"max-nit-value",               QCOM_DSI_BL_MAX_NITS},
+            {"DBVMin",                      kMinDbv},
+            {"DBVMax",                      kMaxDbv},
+            {"panel-gamma",                 QCOM_DSI_BL_PANEL_GAMMA_X1000},
+            {"aab-constraint-emax",         QCOM_DSI_BL_AAB_EMAX_LUX},
+            {"aab-constraint-lmax",         QCOM_DSI_BL_AAB_LMAX_NITS},
+            {"aab-constraint-e2",           QCOM_DSI_BL_AAB_E2_LUX},
+            {"aab-constraint-l2",           QCOM_DSI_BL_AAB_L2_NITS},
+            {"aab-constraint-l0b",          QCOM_DSI_BL_AAB_L0B_NITS},
+            /* CoreBrightness CBAurora sunlight HBM (500 -> 1200 nits over 6001..24000 lux). */
+            {"supports-aurora",             1u},
+            {"aurora-ignore-apce",          1u},
+            {"aurora-ignore-session-limit", 1u},
+            {"aurora-allow-edr",            1u},
+            {"aurora-maximum-nits",         QCOM_DSI_BL_AURORA_MAX_NITS_F32},
+            {"aurora-ramp-up-speed",        QCOM_DSI_BL_AURORA_RAMP_UP_F32},
         };
-        if (OSData *marketing = OSData::withBytes(table, sizeof(table))) {
-            setProperty("backlight-marketing-table", marketing);
-            marketing->release();
+        for (const auto &p : u32Props) {
+            setDataProp(p.key, &p.val, sizeof(p.val));
         }
-        if (OSData *value = OSData::withBytes(&table[2], sizeof(table[2]))) {
-            setProperty("LmaxProduct", value);
-            value->release();
-        }
-        const struct { const char *key; uint32_t nits; } products[] = {
-            {"LminProduct", QCOM_DSI_BL_MIN_NITS},
-            {"LmidProduct", QCOM_DSI_BL_MID_NITS},
+
+        const uint32_t enterLux[3] = {
+            QCOM_DSI_BL_AURORA_ENTER_LUX_F32, QCOM_DSI_BL_AURORA_ENTER_LUX_F32, QCOM_DSI_BL_AURORA_ENTER_LUX_F32,
         };
-        for (const auto &p : products) {
-            if (OSNumber *v = OSNumber::withNumber(p.nits, 32)) {
-                setProperty(p.key, v);
-                v->release();
-            }
+        const uint32_t exitLux[3] = {
+            QCOM_DSI_BL_AURORA_EXIT_LUX_F32, QCOM_DSI_BL_AURORA_EXIT_LUX_F32, QCOM_DSI_BL_AURORA_EXIT_LUX_F32,
+        };
+        const uint32_t satLux[3] = {
+            QCOM_DSI_BL_AURORA_SAT_LUX_F32, QCOM_DSI_BL_AURORA_SAT_LUX_F32, QCOM_DSI_BL_AURORA_SAT_LUX_F32,
+        };
+        setDataProp("aurora-enter-lux", enterLux, sizeof(enterLux));
+        setDataProp("aurora-exit-lux", exitLux, sizeof(exitLux));
+        setDataProp("aurora-saturation-lux", satLux, sizeof(satLux));
+
+        if (OSNumber *capNum = OSNumber::withNumber((uint32_t)QCOM_DSI_BL_MAX_NITS_Q16, 32)) {
+            setProperty("brightness-nits-cap", capNum);
+            capNum->release();
         }
+
         OSDictionary *cal = OSDictionary::withCapacity(6);
         if (!cal) return;
         const struct { const char *key; uint32_t nits; } fields[] = {
@@ -466,7 +631,7 @@ public:
             return false;
         }
 
-        level = to = kMaxDbv / 2u;
+        level = to = QCOM_E6_BL_DEFAULT_DBV;
         uint32_t control = 1u;
         PE_parse_boot_argn("backlight-control", &control, sizeof(control));
         const bool impersonated = (control == 1u) && impersonate();
@@ -642,8 +807,28 @@ public:
             return kIOReturnSuccess;
         }
 
+        bool capChanged = false;
+        OSNumber *capObj = OSDynamicCast(OSNumber, dict->getObject("brightness-nits-cap"));
+        if (!capObj) {
+            capObj = OSDynamicCast(OSNumber, dict->getObject("brightness-nits-max"));
+        }
+        if (capObj) {
+            const int32_t newCap = qcom_dsi_backlight_clamp_nits_cap((int32_t)capObj->unsigned32BitValue());
+            const int32_t oldCap = __atomic_exchange_n(&gNitsCapQ16, newCap, __ATOMIC_ACQ_REL);
+            capChanged = (newCap != oldCap);
+            if (OSNumber *capProp = OSNumber::withNumber((uint32_t)newCap, 32)) {
+                setProperty("brightness-nits-cap", capProp);
+                capProp->release();
+            }
+        }
+
         uint32_t goal = 0u;
         uint64_t milliseconds = 0u;
+        OSNumber *fadePeriod = OSDynamicCast(OSNumber, dict->getObject("FadePeriod"));
+        if (fadePeriod) {
+            milliseconds = ((uint64_t)fadePeriod->unsigned32BitValue() * 1000ull) >> 16;
+            if (milliseconds > 5000ull) milliseconds = 5000ull;
+        }
         if (OSNumber *slider = OSDynamicCast(OSNumber, dict->getObject("fuxi-slider"))) {
             __atomic_store_n(&gSliderAuthoritative, true, __ATOMIC_RELEASE);
             goal = qcom_e6_slider_to_dbv(slider->unsigned32BitValue(), kMaxDbv);
@@ -656,22 +841,16 @@ public:
             goal = qcom_dsi_backlight_dbv_for_nits((int32_t)nits->unsigned32BitValue(), kMaxDbv);
             if (goal && !__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE)) onDisplayPower(true);
         } else if (OSNumber *brt = OSDynamicCast(OSNumber, dict->getObject("brightness"))) {
-            OSNumber *fadePeriod = OSDynamicCast(OSNumber, dict->getObject("FadePeriod"));
             const int32_t requested = (int32_t)brt->unsigned32BitValue();
             goal = requested < 0 ? 0u : (uint32_t)requested > kMaxDbv ? kMaxDbv : (uint32_t)requested;
-            milliseconds = fadePeriod ? ((uint64_t)fadePeriod->unsigned32BitValue() * 1000ull) >> 16 : 0ull;
-            if (milliseconds > 5000ull) milliseconds = 5000ull;
         } else if (OSNumber *lvl = OSDynamicCast(OSNumber, dict->getObject("IOMFBBrightnessLevel"))) {
             const int32_t raw = (int32_t)lvl->unsigned32BitValue();
-            if (raw <= 0) {
-                goal = 0u;
-            } else if (raw <= 65536) {
-                goal = qcom_e6_slider_to_dbv(raw >= 65535 ? 65535u : (uint32_t)raw, kMaxDbv);
-            } else {
-                goal = qcom_dsi_backlight_dbv_for_nits(raw, kMaxDbv);
-            }
+            goal = qcom_dsi_backlight_dbv_for_level(raw, QCOM_DSI_BL_MAX_NITS_Q16, kMaxDbv);
             if (goal && !__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE)) onDisplayPower(true);
         } else {
+            if (capChanged) {
+                refreshPolicy();
+            }
             return kIOReturnSuccess;
         }
 
@@ -767,15 +946,7 @@ extern "C" void qcom_dsi_backlight_probe(void) {
 extern "C" int32_t qcom_dsi_backlight_set_level(int32_t level_q16) {
     QcomDsiBacklight *bl = __atomic_load_n(&QcomDsiBacklight::gInstance, __ATOMIC_ACQUIRE);
     if (!bl) return kIOReturnNotReady;
-    uint32_t goal = 0u;
-    if (level_q16 <= 0) {
-        goal = 0u;
-    } else if (level_q16 <= 65536) {
-        const uint32_t slider = (level_q16 >= 65535) ? 65535u : static_cast<uint32_t>(level_q16);
-        goal = qcom_e6_slider_to_dbv(slider, kMaxDbv);
-    } else {
-        goal = qcom_dsi_backlight_dbv_for_nits(level_q16, kMaxDbv);
-    }
+    const uint32_t goal = qcom_dsi_backlight_dbv_for_level(level_q16, QCOM_DSI_BL_MAX_NITS_Q16, kMaxDbv);
     if (goal && !__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE)) {
         bl->onDisplayPower(true);
     }
