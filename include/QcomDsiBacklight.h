@@ -51,6 +51,10 @@ extern "C" {
 #define QCOM_DSI_BL_AURORA_EXIT_LUX_F32     0x459c4000u /*  5000.0f lux  (aab-constraint-emax)  */
 #define QCOM_DSI_BL_AURORA_SAT_LUX_F32      0x46bb8000u /* 24000.0f lux  (fuxi & V57AP HBM peak)*/
 #define QCOM_DSI_BL_AURORA_RAMP_UP_F32      0x40000000u /*     2.0f s/stop (V57AP DT)           */
+#define QCOM_DSI_BL_AURORA_CLTM_THRESH_F32  0x43fa0000u /*   500.0f nits (SDR max / HBM floor)  */
+#define QCOM_DSI_BL_AURORA_UPO_THRESH_F32   0x43fa0000u /*   500.0f nits (SDR max / HBM floor)  */
+#define QCOM_DSI_BL_AURORA_CLTM_MULT_F32    0x3f970a3du /*     1.18f (Apple AuroraParams default)*/
+#define QCOM_DSI_BL_AURORA_UPO_MULT_F32     0x3f970a3du /*     1.18f (Apple AuroraParams default)*/
 
 /* Pace fade steps at 16 ms (~60 Hz, integer divisor of 120 Hz) to cut DCS 0x51 traffic
  * in half and eliminate the 125 Hz vs 120 Hz beat against DPU9 CMD-mode bursts. */
