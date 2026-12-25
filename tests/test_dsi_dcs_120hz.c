@@ -1091,6 +1091,63 @@ static void test_nits_cap_and_iomfb_level_mapping(void)
            QCOM_E6_BL_EXTENDED_MAX_DBV);
 }
 
+static float u32_bits_to_f32(uint32_t bits)
+{
+    float val = 0.0f;
+    memcpy(&val, &bits, sizeof(val));
+    return val;
+}
+
+/* Models CoreBrightness CBAurora::evaluateEntryConditions (iOS 27.0.1 24A446):
+ *   - Inactive: cap > threshold * enter_mult (strict gt)
+ *   - Active:   cap > threshold              (strict gt) */
+static bool aurora_cap_allows_hbm(float cap_nits, float threshold_nits, float enter_mult, bool active)
+{
+    return active ? (cap_nits > threshold_nits) : (cap_nits > threshold_nits * enter_mult);
+}
+
+static void test_aurora_cltm_upo_entry_conditions(void)
+{
+    const float max_nits = u32_bits_to_f32(QCOM_DSI_BL_AURORA_MAX_NITS_F32);
+    const float cltm_thresh = u32_bits_to_f32(QCOM_DSI_BL_AURORA_CLTM_THRESH_F32);
+    const float upo_thresh = u32_bits_to_f32(QCOM_DSI_BL_AURORA_UPO_THRESH_F32);
+    const float cltm_mult = u32_bits_to_f32(QCOM_DSI_BL_AURORA_CLTM_MULT_F32);
+    const float upo_mult = u32_bits_to_f32(QCOM_DSI_BL_AURORA_UPO_MULT_F32);
+
+    assert(max_nits == 1200.0f);
+    assert(cltm_thresh == 500.0f);
+    assert(upo_thresh == 500.0f);
+    assert(cltm_thresh == (float)QCOM_DSI_BL_NORMAL_MAX_NITS);
+    assert(upo_thresh == (float)QCOM_DSI_BL_NORMAL_MAX_NITS);
+    assert(cltm_mult == 1.18f);
+    assert(upo_mult == 1.18f);
+
+    /* CBAurora::setConfiguration initializes cltmCap = upoCap = aurora-maximum-nits (1200.0f).
+     * With 500.0f * 1.18f = 590.0f < 1200.0f, both entry and active maintenance succeed. */
+    assert(cltm_thresh * cltm_mult == 590.0f);
+    assert(upo_thresh * upo_mult == 590.0f);
+    assert(aurora_cap_allows_hbm(max_nits, cltm_thresh, cltm_mult, false));
+    assert(aurora_cap_allows_hbm(max_nits, upo_thresh, upo_mult, false));
+    assert(aurora_cap_allows_hbm(max_nits, cltm_thresh, cltm_mult, true));
+    assert(aurora_cap_allows_hbm(max_nits, upo_thresh, upo_mult, true));
+
+    /* Hysteresis band (500.0f < cap <= 590.0f): blocks new entry, sustains active HBM. */
+    assert(!aurora_cap_allows_hbm(590.0f, cltm_thresh, cltm_mult, false));
+    assert(aurora_cap_allows_hbm(590.0f, cltm_thresh, cltm_mult, true));
+    assert(!aurora_cap_allows_hbm(550.0f, upo_thresh, upo_mult, false));
+    assert(aurora_cap_allows_hbm(550.0f, upo_thresh, upo_mult, true));
+
+    /* At or below SDR floor (<= 500.0f): blocks both entry and active maintenance (strict gt). */
+    assert(!aurora_cap_allows_hbm(500.0f, cltm_thresh, cltm_mult, false));
+    assert(!aurora_cap_allows_hbm(500.0f, cltm_thresh, cltm_mult, true));
+    assert(!aurora_cap_allows_hbm(450.0f, upo_thresh, upo_mult, false));
+    assert(!aurora_cap_allows_hbm(450.0f, upo_thresh, upo_mult, true));
+
+    /* Regression guard: Apple AuroraParams defaults (1200.0f, 1.18f -> 1416.0f) deadlock a 1200-nit panel. */
+    assert(!aurora_cap_allows_hbm(max_nits, 1200.0f, 1.18f, false));
+    assert(!aurora_cap_allows_hbm(max_nits, 1200.0f, 1.18f, true));
+}
+
 int main(void)
 {
     test_page_alignment();
@@ -1112,6 +1169,7 @@ int main(void)
     test_corebrightness_q16_properties_and_marketing_table();
     test_millinits_clamping_and_hbm_roundtrip();
     test_nits_cap_and_iomfb_level_mapping();
-    printf("PASS: test_dsi_dcs_120hz (all 19 test suites passed)\n");
+    test_aurora_cltm_upo_entry_conditions();
+    printf("PASS: test_dsi_dcs_120hz (all 20 test suites passed)\n");
     return 0;
 }

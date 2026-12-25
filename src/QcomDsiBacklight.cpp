@@ -548,24 +548,31 @@ class QcomDsiBacklight : public IOService {
         setDataProp("user-accessible-max-nits", &userMaxQ16, sizeof(userMaxQ16));
         setDataProp("edr-max-nits", &lMaxQ16, sizeof(lMaxQ16));
 
-        /* Hardware metadata & AAB 3-segment curve anchors (4-byte LE uint32 OSData). */
+        /* Hardware metadata, AAB 3-segment curve anchors (u32), and Aurora parameters (u32 / IEEE-754 f32). */
         const struct { const char *key; uint32_t val; } u32Props[] = {
-            {"max-nit-value",               QCOM_DSI_BL_MAX_NITS},
-            {"DBVMin",                      kMinDbv},
-            {"DBVMax",                      kMaxDbv},
-            {"panel-gamma",                 QCOM_DSI_BL_PANEL_GAMMA_X1000},
-            {"aab-constraint-emax",         QCOM_DSI_BL_AAB_EMAX_LUX},
-            {"aab-constraint-lmax",         QCOM_DSI_BL_AAB_LMAX_NITS},
-            {"aab-constraint-e2",           QCOM_DSI_BL_AAB_E2_LUX},
-            {"aab-constraint-l2",           QCOM_DSI_BL_AAB_L2_NITS},
-            {"aab-constraint-l0b",          QCOM_DSI_BL_AAB_L0B_NITS},
-            /* CoreBrightness CBAurora sunlight HBM (500 -> 1200 nits over 6001..24000 lux). */
-            {"supports-aurora",             1u},
-            {"aurora-ignore-apce",          1u},
-            {"aurora-ignore-session-limit", 1u},
-            {"aurora-allow-edr",            1u},
-            {"aurora-maximum-nits",         QCOM_DSI_BL_AURORA_MAX_NITS_F32},
-            {"aurora-ramp-up-speed",        QCOM_DSI_BL_AURORA_RAMP_UP_F32},
+            {"max-nit-value",                QCOM_DSI_BL_MAX_NITS},
+            {"DBVMin",                       kMinDbv},
+            {"DBVMax",                       kMaxDbv},
+            {"panel-gamma",                  QCOM_DSI_BL_PANEL_GAMMA_X1000},
+            {"aab-constraint-emax",          QCOM_DSI_BL_AAB_EMAX_LUX},
+            {"aab-constraint-lmax",          QCOM_DSI_BL_AAB_LMAX_NITS},
+            {"aab-constraint-e2",            QCOM_DSI_BL_AAB_E2_LUX},
+            {"aab-constraint-l2",            QCOM_DSI_BL_AAB_L2_NITS},
+            {"aab-constraint-l0b",           QCOM_DSI_BL_AAB_L0B_NITS},
+            /* CoreBrightness CBAurora sunlight HBM (500 -> 1200 nits over 6001..24000 lux).
+             * Override AuroraParams defaults (cltm/upoThreshold=1200.0f * 1.18f = 1416.0f)
+             * to the panel's 500.0f SDR floor (500.0f * 1.18f = 590.0f < 1200.0f) so
+             * CBAurora::evaluateEntryConditions passes on Samsung E6 (aurora-maximum-nits=1200). */
+            {"supports-aurora",              1u},
+            {"aurora-ignore-apce",           1u},
+            {"aurora-ignore-session-limit",  1u},
+            {"aurora-allow-edr",             1u},
+            {"aurora-maximum-nits",          QCOM_DSI_BL_AURORA_MAX_NITS_F32},
+            {"aurora-cltm-threshold",        QCOM_DSI_BL_AURORA_CLTM_THRESH_F32},
+            {"aurora-cltm-enter-multiplier", QCOM_DSI_BL_AURORA_CLTM_MULT_F32},
+            {"aurora-upo-threshold",         QCOM_DSI_BL_AURORA_UPO_THRESH_F32},
+            {"aurora-upo-enter-multiplier",  QCOM_DSI_BL_AURORA_UPO_MULT_F32},
+            {"aurora-ramp-up-speed",         QCOM_DSI_BL_AURORA_RAMP_UP_F32},
         };
         for (const auto &p : u32Props) {
             setDataProp(p.key, &p.val, sizeof(p.val));
