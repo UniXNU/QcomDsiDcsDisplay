@@ -19,9 +19,20 @@
 
 namespace {
 
+struct MockDpuHw;
+uint32_t cbRdMdss(void *c, uint32_t off);
+uint32_t cbRdMdp(void *c, uint32_t off);
+void     cbWrMdp(void *c, uint32_t off, uint32_t v);
+uint64_t cbNowAbs(void *c);
+void     cbBarrier(void *);
+
 struct MockDpuHw {
+    static constexpr uint64_t kTePeriodTicks = 200000ull; /* 8.333 ms @ 24 MHz */
+    static constexpr uint64_t kStaleMaxAgeTicks = QCOM_DPU9_VBLANK_STALE_PERIODS * kTePeriodTicks;
+
     std::vector<uint32_t> mdss = std::vector<uint32_t>(0x1000u / 4u, 0u);
     std::vector<uint32_t> mdp  = std::vector<uint32_t>(0x8f000u / 4u, 0u);
+    qcom_dpu9_cmd_vblank_t vb{};
     uint64_t nowTicks = 1000000ull;
     uint32_t fdtHbb = 16u;
     uint32_t lastCtlFlush = 0u;
@@ -51,6 +62,9 @@ struct MockDpuHw {
     }
     void wrMdp(uint32_t off, uint32_t val) {
         assert(off < mdp.size() * 4u && (off & 3u) == 0u);
+        if (off == QCOM_DPU9_INTF1_TEAR_INTR_CLR) {
+            mdp[QCOM_DPU9_INTF1_TEAR_INTR_STAT / 4u] &= ~val;
+        }
         const uint32_t ctlFlushOff = sm8550_dpu9::ctlBase(0u) + sm8550_dpu9::kCtlFlush;
         const uint32_t ctlStartOff = sm8550_dpu9::ctlBase(0u) + sm8550_dpu9::kCtlStart;
         if (off == ctlFlushOff) {
@@ -83,14 +97,23 @@ struct MockDpuHw {
         mdp[off / 4u] = val;
     }
 
+    void fireVblankIrq(uint64_t deltaTicks = kTePeriodTicks) {
+        nowTicks += deltaTicks;
+        mdss[QCOM_DPU9_MDSS_HW_INTR_STATUS / 4u] = QCOM_DPU9_MDSS_INTR_MDP;
+        mdp[QCOM_DPU9_INTF1_TEAR_INTR_STAT / 4u] = QCOM_DPU9_TEAR_IRQ_RD_PTR;
+        qcom_dpu9_cmd_vblank_isr(&vb);
+    }
+
     void seedBootState(bool goodUbwc = true) {
         std::fill(mdss.begin(), mdss.end(), 0u);
         std::fill(mdp.begin(), mdp.end(), 0u);
+        nowTicks = 1000000ull;
         lastCtlFlush = 0u;
         ctlFlushCalls = 0u;
         ctlStartCalls = 0u;
         vbSuspendCalls = 0u;
         vbResumeCalls = 0u;
+        lastVbResetTe = false;
         scanoutReleasedCalls = 0u;
         keepCtlFlushPending = false;
         ubwcDataW1cCount = 0u;
@@ -110,8 +133,16 @@ struct MockDpuHw {
         mdp[(vig0 + 0x0078u) / 4u] = 0x77778888u; // CREQ_LUT_1
         mdp[(vig0 + 0x0134u) / 4u] = 0x00000013u; // CDP_CNTL
         mdp[(vig0 + 0x0330u) / 4u] = 0x000000aau; // CLK_CTRL
+        /* Model Xiaomi 13 UEFI preserved INTF_1 TE (shgt=65520): [31:16] stays 0 while [15:0] moves. */
         mdp[(QCOM_DPU9_INTF1_BASE + QCOM_DPU9_INTF_TEAR_CHECK_EN) / 4u] = 1u;
-        mdp[(QCOM_DPU9_INTF1_BASE + QCOM_DPU9_INTF_TEAR_INT_COUNT) / 4u] = (42u << 16) | 0x0123u;
+        mdp[(QCOM_DPU9_INTF1_BASE + QCOM_DPU9_INTF_TEAR_SYNC_HEIGHT) / 4u] = 65520u;
+        mdp[(QCOM_DPU9_INTF1_BASE + QCOM_DPU9_INTF_TEAR_RD_PTR_IRQ) / 4u] = 2401u;
+        mdp[(QCOM_DPU9_INTF1_BASE + QCOM_DPU9_INTF_TEAR_INT_COUNT) / 4u] = 0x00000123u;
+
+        qcom_dpu9_vblank_io_t vbio = {this, cbRdMdss, cbRdMdp, cbWrMdp, cbNowAbs, cbBarrier};
+        qcom_dpu9_cmd_vblank_init(&vb, &vbio);
+        qcom_dpu9_cmd_vblank_set_max_age(&vb, kStaleMaxAgeTicks);
+        qcom_dpu9_cmd_vblank_arm(&vb, true);
     }
 };
 
@@ -126,13 +157,21 @@ void     cbVbSuspend(void *c, bool resetTe) {
     auto *m = static_cast<MockDpuHw *>(c);
     ++m->vbSuspendCalls;
     m->lastVbResetTe = resetTe;
+    qcom_dpu9_cmd_vblank_suspend_te(&m->vb, resetTe);
 }
-void cbVbResume(void *c) { ++static_cast<MockDpuHw *>(c)->vbResumeCalls; }
+void cbVbResume(void *c) {
+    auto *m = static_cast<MockDpuHw *>(c);
+    ++m->vbResumeCalls;
+    qcom_dpu9_cmd_vblank_resume(&m->vb);
+}
 void cbScanoutRel(void *c) { ++static_cast<MockDpuHw *>(c)->scanoutReleasedCalls; }
+uint64_t cbVbIrqCount(void *c) {
+    return qcom_dpu9_cmd_vblank_irq_count(&static_cast<MockDpuHw *>(c)->vb);
+}
 
 qcom_dpu9_fuxi_host_io_t makeIo(MockDpuHw &hw) {
     return {&hw, cbRdMdss, cbWrMdss, cbRdMdp, cbWrMdp, cbNowAbs, cbFdtHbb, cbBarrier,
-            cbVbSuspend, cbVbResume, cbScanoutRel};
+            cbVbSuspend, cbVbResume, cbScanoutRel, cbVbIrqCount};
 }
 
 native_dpu::LayerDesc makeRgbLayer(uint32_t iova, uint64_t pa, uint32_t sx, uint32_t sy,
@@ -175,7 +214,9 @@ void testRec1Ext4LmBlendAndQosSnapshot() {
     qcom_dpu9_fuxi_host_reset(&io);
     const NativeDpuBackendOps *ops = qcom_dpu9_fuxi_backend_ops();
     assert(ops->start(ops->context, 1080u, 2400u, 120u));
-    assert(ops->frameCounter(ops->context) == (0x10000u | 42u));
+    assert(ops->frameCounter(ops->context) == 0u);
+    hw.fireVblankIrq();
+    assert(ops->frameCounter(ops->context) == 0x80000001u);
 
     /* Fix #1 + #2 + #3 + #5: Exercise SmartDMA REC0+REC1 on DMA0 + DMA4 -> CTL_LAYER_EXT4 (0x00b8). */
     qcom_dpu9_fuxi_host_exercise_rec1_and_ext4(0x10000000u, 800u, 0x20000000u, 1200u, true, 0x30000000u);
@@ -734,65 +775,114 @@ void testTwoLayerVideoAndBgraOverlay() {
     ops->stop(ops->context);
 }
 
-void testFrameCounterTearShiftWrapAndGating() {
+void testFrameCounterVblankIrqWrapAndGating() {
     MockDpuHw hw;
     hw.seedBootState(true);
     const auto io = makeIo(hw);
     qcom_dpu9_fuxi_host_reset(&io);
     const NativeDpuBackendOps *ops = qcom_dpu9_fuxi_backend_ops();
 
-    const uint32_t tearEnOff = (QCOM_DPU9_INTF1_BASE + QCOM_DPU9_INTF_TEAR_CHECK_EN) / 4u;
     const uint32_t intCntOff = (QCOM_DPU9_INTF1_BASE + QCOM_DPU9_INTF_TEAR_INT_COUNT) / 4u;
 
     /* 1. Null context and stopped state MUST return 0 (unavailable). */
     assert(ops->frameCounter(nullptr) == 0u);
     assert(ops->frameCounter(ops->context) == 0u);
 
+    /* 1b. Missing vblank_irq_count callback returns 0 cleanly. */
+    qcom_dpu9_fuxi_host_io_t noVbIo = io;
+    noVbIo.vblank_irq_count = nullptr;
+    qcom_dpu9_fuxi_host_reset(&noVbIo);
     assert(ops->start(ops->context, 1080u, 2400u, 120u));
-
-    /* 2. TE disabled (INTF_TEAR_CHECK_EN bit 0 == 0) MUST return 0, never frozen 0x10000. */
-    hw.mdp[tearEnOff] = 0u;
-    hw.mdp[intCntOff] = 0x00420001u;
     assert(ops->frameCounter(ops->context) == 0u);
-    hw.mdp[intCntOff] = 0x00000000u;
+    ops->stop(ops->context);
+
+    /* 2. Started & armed, but before first RD_PTR TE IRQ (irq_count == 0):
+     *    MUST return 0u even with INTF_TEAR_CHECK_EN==1 and frozen [31:16]==0
+     *    (NEVER returns frozen 0x10000u that stalls NativeLegacyDisplay 50 ms!). */
+    qcom_dpu9_fuxi_host_reset(&io);
+    assert(ops->start(ops->context, 1080u, 2400u, 120u));
+    hw.mdp[intCntOff] = 0x00000123u;
     assert(ops->frameCounter(ops->context) == 0u);
-    hw.mdp[tearEnOff] = 1u;
 
-    /* 3. Intra-frame scanline changes ([15:0] rd_ptr_line_count) MUST return identical frame counter! */
-    hw.mdp[intCntOff] = 0x00420001u;
-    const uint32_t fcLineStart = ops->frameCounter(ops->context);
-    assert(fcLineStart == 0x10042u);
-    hw.mdp[intCntOff] = 0x00420500u;
-    const uint32_t fcLineMid = ops->frameCounter(ops->context);
-    assert(fcLineMid == 0x10042u);
-    assert(fcLineMid == fcLineStart);
-    hw.mdp[intCntOff] = 0x0042ffffu;
-    assert(ops->frameCounter(ops->context) == 0x10042u);
+    /* 3. Real Xiaomi 13 live-silicon model: INTF_TEAR_INT_COUNT_VAL[31:16] stays frozen at 0
+     *    while scanline [15:0] sweeps across the frame; frameCounter MUST stay constant within
+     *    a single TE period and advance by +1 on each real RD_PTR TE ISR! */
+    hw.fireVblankIrq();
+    const uint32_t fc1 = ops->frameCounter(ops->context);
+    assert(fc1 == 0x80000001u);
+    hw.mdp[intCntOff] = 0x00000001u;
+    assert(ops->frameCounter(ops->context) == fc1);
+    hw.mdp[intCntOff] = 0x00000500u;
+    assert(ops->frameCounter(ops->context) == fc1);
+    hw.mdp[intCntOff] = 0x00000960u;
+    assert(ops->frameCounter(ops->context) == fc1);
+    hw.mdp[intCntOff] = 0x0000ffffu;
+    assert(ops->frameCounter(ops->context) == fc1);
 
-    /* 4. Frame-count increment across TE ([31:16] rd_ptr_frame_count) MUST return distinct value! */
-    hw.mdp[intCntOff] = 0x00430001u;
-    const uint32_t fcNextTe = ops->frameCounter(ops->context);
-    assert(fcNextTe == 0x10043u);
-    assert(fcNextTe != fcLineMid);
+    /* Next real 120 Hz RD_PTR TE interrupt advances counter by +1 even with [31:16]==0! */
+    hw.fireVblankIrq();
+    const uint32_t fc2 = ops->frameCounter(ops->context);
+    assert(fc2 == 0x80000002u);
+    assert(fc2 != fc1);
 
-    /* 5. 16-bit wrap (0xffff -> 0x0000 -> 0x0001) MUST NEVER return 0! */
-    hw.mdp[intCntOff] = 0xffff0100u;
+    /* 4. Disarmed VBlank IRQ returns 0u (safe CTL_FLUSH fallback); re-arming restores live counter. */
+    qcom_dpu9_cmd_vblank_arm(&hw.vb, false);
+    assert(ops->frameCounter(ops->context) == 0u);
+    qcom_dpu9_cmd_vblank_arm(&hw.vb, true);
+    assert(ops->frameCounter(ops->context) == fc2);
+
+    /* 5. Suspended VBlank IRQ returns 0u; resuming while fresh restores counter. */
+    qcom_dpu9_cmd_vblank_suspend(&hw.vb);
+    assert(ops->frameCounter(ops->context) == 0u);
+    qcom_dpu9_cmd_vblank_resume(&hw.vb);
+    assert(ops->frameCounter(ops->context) == fc2);
+
+    /* 6. Blanked display returns 0u; waking after sleep (> max_age_abs) stays 0u during wake edge
+     *    until the first fresh post-wake RD_PTR TE interrupt fires! */
+    assert(ops->blank(ops->context, true));
+    assert(ops->frameCounter(ops->context) == 0u);
+    hw.nowTicks += MockDpuHw::kStaleMaxAgeTicks + 1000ull;
+    assert(ops->blank(ops->context, false));
+    assert(ops->frameCounter(ops->context) == 0u);
+    hw.fireVblankIrq();
+    assert(ops->frameCounter(ops->context) == 0x80000003u);
+
+    /* 7. Stale TE (4+ missed 120 Hz TE periods without suspend) drops to 0u before 50 ms latch timeout;
+     *    next real TE interrupt immediately revives it. */
+    hw.nowTicks += MockDpuHw::kStaleMaxAgeTicks;
+    assert(ops->frameCounter(ops->context) == 0x80000003u); /* inclusive boundary still fresh */
+    hw.nowTicks += 1ull;
+    assert(ops->frameCounter(ops->context) == 0u); /* stale -> fallback to CTL_FLUSH */
+    hw.fireVblankIrq();
+    assert(ops->frameCounter(ops->context) == 0x80000004u);
+
+    /* 8. Faulted VBlank IRQ returns 0u. */
+    __atomic_store_n(&hw.vb.faulted, 1u, __ATOMIC_RELEASE);
+    assert(ops->frameCounter(ops->context) == 0u);
+    __atomic_store_n(&hw.vb.faulted, 0u, __ATOMIC_RELEASE);
+    assert(ops->frameCounter(ops->context) == 0x80000004u);
+
+    /* 9. 31-bit wrap (0x7fffffff -> 0x80000000 -> 0x80000001) & 32-bit wrap via real ISR MUST NEVER return 0u! */
+    __atomic_store_n(&hw.vb.irq_count, 0x7ffffffeull, __ATOMIC_RELEASE);
+    hw.fireVblankIrq(); /* irq_count = 0x7fffffff */
     const uint32_t fcPreWrap = ops->frameCounter(ops->context);
-    assert(fcPreWrap == 0x1ffffu);
-    hw.mdp[intCntOff] = 0x00000000u;
+    assert(fcPreWrap == 0xffffffffu);
+    hw.fireVblankIrq(); /* irq_count = 0x80000000 */
     const uint32_t fcWrapZero = ops->frameCounter(ops->context);
-    assert(fcWrapZero == 0x10000u);
+    assert(fcWrapZero == 0x80000000u);
     assert(fcWrapZero != 0u && fcWrapZero != fcPreWrap);
-    hw.mdp[intCntOff] = 0x00000010u;
-    const uint32_t fcWrapLine16 = ops->frameCounter(ops->context);
-    assert(fcWrapLine16 == 0x10000u);
-    assert(fcWrapLine16 == fcWrapZero);
-    hw.mdp[intCntOff] = 0x00010005u;
+    hw.fireVblankIrq(); /* irq_count = 0x80000001 */
     const uint32_t fcPostWrap = ops->frameCounter(ops->context);
-    assert(fcPostWrap == 0x10001u);
-    assert(fcPostWrap != fcWrapLine16);
+    assert(fcPostWrap == 0x80000001u);
+    assert(fcPostWrap != fcWrapZero);
 
-    /* 6. Stopped state returns 0 again. */
+    __atomic_store_n(&hw.vb.irq_count, 0xfffffffeull, __ATOMIC_RELEASE);
+    hw.fireVblankIrq(); /* irq_count = 0xffffffff */
+    assert(ops->frameCounter(ops->context) == 0xffffffffu);
+    hw.fireVblankIrq(); /* irq_count = 0x100000000 */
+    assert(ops->frameCounter(ops->context) == 0x80000000u);
+
+    /* 10. Stopped state returns 0u again. */
     ops->stop(ops->context);
     assert(ops->frameCounter(ops->context) == 0u);
 }
@@ -806,7 +896,7 @@ int main() {
     testUbwcGatingMetaErrorAnd16Slots();
     testKickoffCtl0SerializationHookAndFlushPending();
     testTwoLayerVideoAndBgraOverlay();
-    testFrameCounterTearShiftWrapAndGating();
-    std::puts("PASS: test_dpu9_fuxi_scanout (all 13 DPU 9.0 + INTF_TEAR frameCounter + 2-layer video/BGRA + DSI0 kickoff serialization suites passed)");
+    testFrameCounterVblankIrqWrapAndGating();
+    std::puts("PASS: test_dpu9_fuxi_scanout (all 13 DPU 9.0 + RD_PTR VBlank frameCounter + 2-layer video/BGRA + DSI0 kickoff serialization suites passed)");
     return 0;
 }

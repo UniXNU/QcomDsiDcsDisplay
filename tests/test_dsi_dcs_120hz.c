@@ -593,6 +593,72 @@ static void test_dpu9_120hz_te_vblank(void)
     assert((m.mdp_regs[QCOM_DPU9_INTF1_TEAR_INTR_EN / 4u] & QCOM_DPU9_TEAR_IRQ_RD_PTR) != 0u);
 }
 
+static void test_dpu9_vblank_irq_count_gating_and_staleness(void)
+{
+    assert(QCOM_DPU9_VBLANK_STALE_PERIODS == 4u);
+    assert(QCOM_DPU9_VBLANK_STALE_NS == 33333332ull);
+    assert(qcom_dpu9_cmd_vblank_irq_count(NULL) == 0ull);
+
+    static mock_dpu_vb_t m;
+    memset(&m, 0, sizeof(m));
+    qcom_dpu9_cmd_vblank_t vb;
+    memset(&vb, 0, sizeof(vb));
+    /* Uninitialized / disabled vblank returns 0. */
+    assert(qcom_dpu9_cmd_vblank_irq_count(&vb) == 0ull);
+
+    qcom_dpu9_vblank_io_t io = {&m, mock_vb_rd_mdss, mock_vb_rd_mdp, mock_vb_wr_mdp, mock_vb_now, mock_dsi_barrier};
+    qcom_dpu9_cmd_vblank_init(&vb, &io);
+    /* 4 * 200,000 ticks @ 24 MHz = 800,000 ticks (~33.33 ms). */
+    const uint64_t max_age = 800000ull;
+    qcom_dpu9_cmd_vblank_set_max_age(&vb, max_age);
+
+    /* Disarmed returns 0; armed with irq_count == 0 returns 0. */
+    assert(qcom_dpu9_cmd_vblank_irq_count(&vb) == 0ull);
+    qcom_dpu9_cmd_vblank_arm(&vb, true);
+    assert(qcom_dpu9_cmd_vblank_irq_count(&vb) == 0ull);
+
+    /* Real RD_PTR TE ISR advances irq_count monotonically. */
+    m.mdss_intr = QCOM_DPU9_MDSS_INTR_MDP;
+    m.mdp_regs[QCOM_DPU9_INTF1_TEAR_INTR_STAT / 4u] = QCOM_DPU9_TEAR_IRQ_RD_PTR;
+    m.clock_abs = 2000000ull;
+    qcom_dpu9_cmd_vblank_isr(&vb);
+    assert(qcom_dpu9_cmd_vblank_irq_count(&vb) == 1ull);
+
+    /* Fresh within max_age (including exact boundary and now < last race) stays live. */
+    m.clock_abs = 2000000ull - 50ull;
+    assert(qcom_dpu9_cmd_vblank_irq_count(&vb) == 1ull);
+    m.clock_abs = 2000000ull + max_age;
+    assert(qcom_dpu9_cmd_vblank_irq_count(&vb) == 1ull);
+
+    /* Stale (> max_age missed TE periods) returns 0 to prevent 50 ms latch stalls. */
+    m.clock_abs = 2000000ull + max_age + 1ull;
+    assert(qcom_dpu9_cmd_vblank_irq_count(&vb) == 0ull);
+
+    /* Next RD_PTR TE ISR refreshes last_vblank_abs and advances irq_count to 2. */
+    m.mdp_regs[QCOM_DPU9_INTF1_TEAR_INTR_STAT / 4u] = QCOM_DPU9_TEAR_IRQ_RD_PTR;
+    qcom_dpu9_cmd_vblank_isr(&vb);
+    assert(qcom_dpu9_cmd_vblank_irq_count(&vb) == 2ull);
+
+    /* Disarmed, suspended, and faulted all force 0. */
+    qcom_dpu9_cmd_vblank_arm(&vb, false);
+    assert(qcom_dpu9_cmd_vblank_irq_count(&vb) == 0ull);
+    qcom_dpu9_cmd_vblank_arm(&vb, true);
+    assert(qcom_dpu9_cmd_vblank_irq_count(&vb) == 2ull);
+
+    qcom_dpu9_cmd_vblank_suspend(&vb);
+    assert(qcom_dpu9_cmd_vblank_irq_count(&vb) == 0ull);
+    /* Resuming after sleep (> max_age) remains 0 until fresh post-wake TE arrives. */
+    m.clock_abs += max_age + 100ull;
+    qcom_dpu9_cmd_vblank_resume(&vb);
+    assert(qcom_dpu9_cmd_vblank_irq_count(&vb) == 0ull);
+    m.mdp_regs[QCOM_DPU9_INTF1_TEAR_INTR_STAT / 4u] = QCOM_DPU9_TEAR_IRQ_RD_PTR;
+    qcom_dpu9_cmd_vblank_isr(&vb);
+    assert(qcom_dpu9_cmd_vblank_irq_count(&vb) == 3ull);
+
+    vb.faulted = 1u;
+    assert(qcom_dpu9_cmd_vblank_irq_count(&vb) == 0ull);
+}
+
 static void test_ubwc4_and_qseed4_packing(void)
 {
     /* SM8550 UBWC 4.0/4.2 global MDSS_UBWC_STATIC (swizzle=6, bank_spread=1, hbb=16, macrotile=1). */
@@ -1155,6 +1221,7 @@ int main(void)
     test_standby_sleep_and_wake_restores_120hz();
     test_backlight_curve_and_dcs51();
     test_dpu9_120hz_te_vblank();
+    test_dpu9_vblank_irq_count_gating_and_staleness();
     test_ubwc4_and_qseed4_packing();
     test_dsi_error_recovery_restores_regs();
     test_dsi_intr_ctrl_masks_polled_irqs();
@@ -1170,6 +1237,6 @@ int main(void)
     test_millinits_clamping_and_hbm_roundtrip();
     test_nits_cap_and_iomfb_level_mapping();
     test_aurora_cltm_upo_entry_conditions();
-    printf("PASS: test_dsi_dcs_120hz (all 20 test suites passed)\n");
+    printf("PASS: test_dsi_dcs_120hz (all 21 test suites passed)\n");
     return 0;
 }

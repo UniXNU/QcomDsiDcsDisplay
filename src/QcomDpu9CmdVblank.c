@@ -8,6 +8,7 @@
 #if defined(KERNEL) || defined(XNU_KERNEL_PRIVATE)
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
+#include <kern/clock.h>
 #include <mach/mach_time.h>
 #include <mach/vm_param.h>
 #include <pexpert/pexpert.h>
@@ -200,6 +201,37 @@ uint64_t qcom_dpu9_cmd_vblank_last_abs(const qcom_dpu9_cmd_vblank_t *vb)
     return __atomic_load_n(&vb->last_vblank_abs, __ATOMIC_ACQUIRE);
 }
 
+void qcom_dpu9_cmd_vblank_set_max_age(qcom_dpu9_cmd_vblank_t *vb, uint64_t max_age_abs)
+{
+    if (!vb) {
+        return;
+    }
+    __atomic_store_n(&vb->max_age_abs, max_age_abs, __ATOMIC_RELEASE);
+}
+
+uint64_t qcom_dpu9_cmd_vblank_irq_count(const qcom_dpu9_cmd_vblank_t *vb)
+{
+    if (!vb || !vb->enabled ||
+        __atomic_load_n(&vb->faulted, __ATOMIC_ACQUIRE) != 0u ||
+        __atomic_load_n(&vb->suspended, __ATOMIC_ACQUIRE) != 0u ||
+        __atomic_load_n(&vb->armed, __ATOMIC_ACQUIRE) == 0u) {
+        return 0ull;
+    }
+    const uint64_t cnt = __atomic_load_n(&vb->irq_count, __ATOMIC_ACQUIRE);
+    if (cnt == 0ull) {
+        return 0ull;
+    }
+    const uint64_t max_age = __atomic_load_n(&vb->max_age_abs, __ATOMIC_ACQUIRE);
+    if (max_age != 0ull && vb->io.now_abs) {
+        const uint64_t now = vb->io.now_abs(vb->io.cookie);
+        const uint64_t last = __atomic_load_n(&vb->last_vblank_abs, __ATOMIC_ACQUIRE);
+        if (last == 0ull || (now > last && (now - last) > max_age)) {
+            return 0ull;
+        }
+    }
+    return cnt;
+}
+
 void qcom_dpu9_cmd_vblank_isr(void *ctx)
 {
     qcom_dpu9_cmd_vblank_t *vb = (qcom_dpu9_cmd_vblank_t *)ctx;
@@ -224,7 +256,7 @@ void qcom_dpu9_cmd_vblank_isr(void *ctx)
         vb_wr_mdp(vb, QCOM_DPU9_INTF1_TEAR_INTR_CLR, QCOM_DPU9_TEAR_IRQ_RD_PTR);
         const uint64_t now = vb->io.now_abs ? vb->io.now_abs(vb->io.cookie) : 0ull;
         __atomic_store_n(&vb->last_vblank_abs, now, __ATOMIC_RELEASE);
-        __atomic_fetch_add(&vb->irq_count, 1ull, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&vb->irq_count, 1ull, __ATOMIC_RELEASE);
         qcom_dpu9_vblank_cb_t cb = __atomic_load_n(&vb->cb, __ATOMIC_ACQUIRE);
         void *cb_ctx = __atomic_load_n(&vb->cb_ctx, __ATOMIC_ACQUIRE);
         if (cb) {
@@ -326,6 +358,9 @@ void qcom_dpu9_cmd_vblank_probe(void)
 
     qcom_dpu9_vblank_io_t io = {k, k_vb_rd_mdss, k_vb_rd_mdp, k_vb_wr_mdp, k_vb_now_abs, k_vb_barrier};
     qcom_dpu9_cmd_vblank_init(&k->vb, &io);
+    uint64_t stale_abs = 0ull;
+    nanoseconds_to_absolutetime(QCOM_DPU9_VBLANK_STALE_NS, &stale_abs);
+    qcom_dpu9_cmd_vblank_set_max_age(&k->vb, stale_abs);
 
     /* Defer INTF_1 TEAR_CHECK reprogramming until DPU9 actually arms vblank
      * (sheng_dpu_vblank_arm(true)) so UEFI cont_splash keeps refreshing the
@@ -417,6 +452,12 @@ void qcom_dpu9_cmd_vblank_kernel_resume(void)
         IOLog("qcom-dpu9-vblank: INTF_1 CMD-mode 120 Hz TE reprogrammed on wake (vsync_cnt=%u)\n",
               k->vb.te.vsync_count);
     }
+}
+
+uint64_t qcom_dpu9_cmd_vblank_kernel_irq_count(void)
+{
+    const qcom_dpu9_kernel_vblank_t *k = __atomic_load_n(&g_kernel_vb, __ATOMIC_ACQUIRE);
+    return k ? qcom_dpu9_cmd_vblank_irq_count(&k->vb) : 0ull;
 }
 
 uint64_t sheng_dpu_vblank_last_abs(void)

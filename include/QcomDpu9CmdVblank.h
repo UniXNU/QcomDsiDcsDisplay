@@ -45,7 +45,10 @@ extern "C" {
 #define QCOM_DPU9_INTF_TEAR_AUTOREFRESH 0x2b4u
 
 /* INTF_TEAR_INT_COUNT_VAL (0x298) bitfields (SM8550 DPU 9.0 / Linux dpu_hw_intf.c
- * dpu_hw_intf_get_vsync_info & MiCode fuxi-t-oss sde_hw_intf.c sde_hw_intf_get_vsync_info). */
+ * dpu_hw_intf_get_vsync_info & MiCode fuxi-t-oss sde_hw_intf.c sde_hw_intf_get_vsync_info).
+ * Note: Under Xiaomi 13's UEFI-preserved INTF_1 external-TE setup (shgt=65520),
+ * [31:16] rd_ptr_frame_count does not tick on TE; use QcomDpu9CmdVblank's RD_PTR
+ * IRQ counter (qcom_dpu9_cmd_vblank_irq_count) for frame-boundary tracking. */
 #define QCOM_DPU9_TEAR_FRAME_COUNT_SHIFT 16u
 #define QCOM_DPU9_TEAR_FRAME_COUNT_MASK  0xffffu
 #define QCOM_DPU9_TEAR_LINE_COUNT_MASK   0xffffu
@@ -74,6 +77,9 @@ extern "C" {
 #define QCOM_DPU9_TE_THRESH_START       4u
 #define QCOM_DPU9_TE_THRESH_CONTINUE    4u
 #define QCOM_DPU9_VBLANK_MAX_SPURIOUS   50000u
+/* 4 missed 120 Hz TE periods (~33.3 ms, strictly below NativeLegacyDisplay's 50 ms latch timeout). */
+#define QCOM_DPU9_VBLANK_STALE_PERIODS  4u
+#define QCOM_DPU9_VBLANK_STALE_NS       ((uint64_t)QCOM_DPU9_VBLANK_STALE_PERIODS * (uint64_t)QCOM_DPU9_LOCKED_PERIOD_NS)
 
 typedef struct {
     uint32_t vsync_sel;
@@ -111,6 +117,7 @@ typedef struct {
     volatile uint32_t spurious;
     volatile uint64_t irq_count;
     volatile uint64_t last_vblank_abs;
+    volatile uint64_t max_age_abs;
     qcom_dpu9_vblank_cb_t cb;
     void *cb_ctx;
 } qcom_dpu9_cmd_vblank_t;
@@ -137,6 +144,8 @@ void qcom_dpu9_cmd_vblank_suspend(qcom_dpu9_cmd_vblank_t *vb);
 void qcom_dpu9_cmd_vblank_suspend_te(qcom_dpu9_cmd_vblank_t *vb, bool reset_te);
 void qcom_dpu9_cmd_vblank_resume(qcom_dpu9_cmd_vblank_t *vb);
 uint64_t qcom_dpu9_cmd_vblank_last_abs(const qcom_dpu9_cmd_vblank_t *vb);
+void qcom_dpu9_cmd_vblank_set_max_age(qcom_dpu9_cmd_vblank_t *vb, uint64_t max_age_abs);
+uint64_t qcom_dpu9_cmd_vblank_irq_count(const qcom_dpu9_cmd_vblank_t *vb);
 
 /* GIC SPI 83 interrupt handler (dispatches INTF_1 TEAR RD_PTR VBlank). */
 void qcom_dpu9_cmd_vblank_isr(void *ctx);
@@ -145,6 +154,7 @@ void qcom_dpu9_cmd_vblank_isr(void *ctx);
 void qcom_dpu9_cmd_vblank_probe(void);
 void qcom_dpu9_cmd_vblank_kernel_suspend(bool reset_te);
 void qcom_dpu9_cmd_vblank_kernel_resume(void);
+uint64_t qcom_dpu9_cmd_vblank_kernel_irq_count(void);
 int sheng_dpu_vblank_register(void (*cb)(void *), void *ctx);
 void sheng_dpu_vblank_arm(bool enable);
 uint64_t sheng_dpu_vblank_last_abs(void);

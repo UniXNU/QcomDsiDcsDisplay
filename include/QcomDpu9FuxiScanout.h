@@ -313,6 +313,7 @@ typedef struct {
     void     (*vblank_suspend)(void *cookie, bool reset_te);
     void     (*vblank_resume)(void *cookie);
     void     (*scanout_released)(void *cookie);
+    uint64_t (*vblank_irq_count)(void *cookie);
 } qcom_dpu9_fuxi_host_io_t;
 
 void qcom_dpu9_fuxi_host_reset(const qcom_dpu9_fuxi_host_io_t *io);
