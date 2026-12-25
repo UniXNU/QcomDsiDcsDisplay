@@ -35,7 +35,7 @@ extern "C" {
 #define QCOM_DPU9_INTF_TEAR_SYNC_HEIGHT 0x28cu
 #define QCOM_DPU9_INTF_TEAR_SYNC_WRCNT  0x290u
 #define QCOM_DPU9_INTF_TEAR_VSYNC_INIT  0x294u
-#define QCOM_DPU9_INTF_TEAR_INT_COUNT   0x298u
+#define QCOM_DPU9_INTF_TEAR_INT_COUNT   0x298u /* [31:16] rd_ptr_frame_count, [15:0] rd_ptr_line_count */
 #define QCOM_DPU9_INTF_TEAR_SYNC_THRESH 0x29cu
 #define QCOM_DPU9_INTF_TEAR_START_POS   0x2a0u
 #define QCOM_DPU9_INTF_TEAR_RD_PTR_IRQ  0x2a4u
@@ -43,6 +43,12 @@ extern "C" {
 #define QCOM_DPU9_INTF_TEAR_OUT_LINE    0x2acu
 #define QCOM_DPU9_INTF_TEAR_LINE_COUNT  0x2b0u
 #define QCOM_DPU9_INTF_TEAR_AUTOREFRESH 0x2b4u
+
+/* INTF_TEAR_INT_COUNT_VAL (0x298) bitfields (SM8550 DPU 9.0 / Linux dpu_hw_intf.c
+ * dpu_hw_intf_get_vsync_info & MiCode fuxi-t-oss sde_hw_intf.c sde_hw_intf_get_vsync_info). */
+#define QCOM_DPU9_TEAR_FRAME_COUNT_SHIFT 16u
+#define QCOM_DPU9_TEAR_FRAME_COUNT_MASK  0xffffu
+#define QCOM_DPU9_TEAR_LINE_COUNT_MASK   0xffffu
 
 /* INTF_TEAR_SYNC_CONFIG_VSYNC bitfields. */
 #define QCOM_DPU9_TE_VSYNC_COUNT_MASK   0x0007ffffu
