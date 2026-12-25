@@ -110,7 +110,8 @@ struct MockDpuHw {
         mdp[(vig0 + 0x0078u) / 4u] = 0x77778888u; // CREQ_LUT_1
         mdp[(vig0 + 0x0134u) / 4u] = 0x00000013u; // CDP_CNTL
         mdp[(vig0 + 0x0330u) / 4u] = 0x000000aau; // CLK_CTRL
-        mdp[(QCOM_DPU9_INTF1_BASE + QCOM_DPU9_INTF_TEAR_INT_COUNT) / 4u] = 42u;
+        mdp[(QCOM_DPU9_INTF1_BASE + QCOM_DPU9_INTF_TEAR_CHECK_EN) / 4u] = 1u;
+        mdp[(QCOM_DPU9_INTF1_BASE + QCOM_DPU9_INTF_TEAR_INT_COUNT) / 4u] = (42u << 16) | 0x0123u;
     }
 };
 
@@ -174,7 +175,7 @@ void testRec1Ext4LmBlendAndQosSnapshot() {
     qcom_dpu9_fuxi_host_reset(&io);
     const NativeDpuBackendOps *ops = qcom_dpu9_fuxi_backend_ops();
     assert(ops->start(ops->context, 1080u, 2400u, 120u));
-    assert(ops->frameCounter(ops->context) == 42u);
+    assert(ops->frameCounter(ops->context) == (0x10000u | 42u));
 
     /* Fix #1 + #2 + #3 + #5: Exercise SmartDMA REC0+REC1 on DMA0 + DMA4 -> CTL_LAYER_EXT4 (0x00b8). */
     qcom_dpu9_fuxi_host_exercise_rec1_and_ext4(0x10000000u, 800u, 0x20000000u, 1200u, true, 0x30000000u);
@@ -733,6 +734,69 @@ void testTwoLayerVideoAndBgraOverlay() {
     ops->stop(ops->context);
 }
 
+void testFrameCounterTearShiftWrapAndGating() {
+    MockDpuHw hw;
+    hw.seedBootState(true);
+    const auto io = makeIo(hw);
+    qcom_dpu9_fuxi_host_reset(&io);
+    const NativeDpuBackendOps *ops = qcom_dpu9_fuxi_backend_ops();
+
+    const uint32_t tearEnOff = (QCOM_DPU9_INTF1_BASE + QCOM_DPU9_INTF_TEAR_CHECK_EN) / 4u;
+    const uint32_t intCntOff = (QCOM_DPU9_INTF1_BASE + QCOM_DPU9_INTF_TEAR_INT_COUNT) / 4u;
+
+    /* 1. Null context and stopped state MUST return 0 (unavailable). */
+    assert(ops->frameCounter(nullptr) == 0u);
+    assert(ops->frameCounter(ops->context) == 0u);
+
+    assert(ops->start(ops->context, 1080u, 2400u, 120u));
+
+    /* 2. TE disabled (INTF_TEAR_CHECK_EN bit 0 == 0) MUST return 0, never frozen 0x10000. */
+    hw.mdp[tearEnOff] = 0u;
+    hw.mdp[intCntOff] = 0x00420001u;
+    assert(ops->frameCounter(ops->context) == 0u);
+    hw.mdp[intCntOff] = 0x00000000u;
+    assert(ops->frameCounter(ops->context) == 0u);
+    hw.mdp[tearEnOff] = 1u;
+
+    /* 3. Intra-frame scanline changes ([15:0] rd_ptr_line_count) MUST return identical frame counter! */
+    hw.mdp[intCntOff] = 0x00420001u;
+    const uint32_t fcLineStart = ops->frameCounter(ops->context);
+    assert(fcLineStart == 0x10042u);
+    hw.mdp[intCntOff] = 0x00420500u;
+    const uint32_t fcLineMid = ops->frameCounter(ops->context);
+    assert(fcLineMid == 0x10042u);
+    assert(fcLineMid == fcLineStart);
+    hw.mdp[intCntOff] = 0x0042ffffu;
+    assert(ops->frameCounter(ops->context) == 0x10042u);
+
+    /* 4. Frame-count increment across TE ([31:16] rd_ptr_frame_count) MUST return distinct value! */
+    hw.mdp[intCntOff] = 0x00430001u;
+    const uint32_t fcNextTe = ops->frameCounter(ops->context);
+    assert(fcNextTe == 0x10043u);
+    assert(fcNextTe != fcLineMid);
+
+    /* 5. 16-bit wrap (0xffff -> 0x0000 -> 0x0001) MUST NEVER return 0! */
+    hw.mdp[intCntOff] = 0xffff0100u;
+    const uint32_t fcPreWrap = ops->frameCounter(ops->context);
+    assert(fcPreWrap == 0x1ffffu);
+    hw.mdp[intCntOff] = 0x00000000u;
+    const uint32_t fcWrapZero = ops->frameCounter(ops->context);
+    assert(fcWrapZero == 0x10000u);
+    assert(fcWrapZero != 0u && fcWrapZero != fcPreWrap);
+    hw.mdp[intCntOff] = 0x00000010u;
+    const uint32_t fcWrapLine16 = ops->frameCounter(ops->context);
+    assert(fcWrapLine16 == 0x10000u);
+    assert(fcWrapLine16 == fcWrapZero);
+    hw.mdp[intCntOff] = 0x00010005u;
+    const uint32_t fcPostWrap = ops->frameCounter(ops->context);
+    assert(fcPostWrap == 0x10001u);
+    assert(fcPostWrap != fcWrapLine16);
+
+    /* 6. Stopped state returns 0 again. */
+    ops->stop(ops->context);
+    assert(ops->frameCounter(ops->context) == 0u);
+}
+
 int main() {
     testV2OpsAndDefaults();
     testRec1Ext4LmBlendAndQosSnapshot();
@@ -742,6 +806,7 @@ int main() {
     testUbwcGatingMetaErrorAnd16Slots();
     testKickoffCtl0SerializationHookAndFlushPending();
     testTwoLayerVideoAndBgraOverlay();
-    std::puts("PASS: test_dpu9_fuxi_scanout (all 12 DPU 9.0 + 2-layer video/BGRA + DSI0 kickoff serialization suites passed)");
+    testFrameCounterTearShiftWrapAndGating();
+    std::puts("PASS: test_dpu9_fuxi_scanout (all 13 DPU 9.0 + INTF_TEAR frameCounter + 2-layer video/BGRA + DSI0 kickoff serialization suites passed)");
     return 0;
 }

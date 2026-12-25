@@ -1209,10 +1209,23 @@ static uint32_t fuxiDpu9ActiveScanoutKeys(void *ctx, native_dpu::SurfaceKey *out
     return n;
 }
 
+/* SM8550 DPU 9.0 INTF_TEAR_INT_COUNT_VAL (INTF_1 + 0x298 = 0x35298; Linux
+ * drivers/gpu/drm/msm/disp/dpu1/dpu_hw_intf.c dpu_hw_intf_get_vsync_info &
+ * MiCode fuxi-t-oss sde_hw_intf.c sde_hw_intf_get_vsync_info):
+ *   [31:16] = rd_ptr_frame_count (increments once per panel TE / VSYNC)
+ *   [15:0]  = rd_ptr_line_count  (live scanline, changes every ~3.4 us)
+ * Shift >> 16 so intra-frame scanline movement never spoofs a TE advance, and
+ * OR 0x10000u so a genuine 16-bit wrap (0xffff -> 0x0000) never returns 0
+ * (which callers treat as "frame counter unavailable"). Return 0 only when
+ * stopped or INTF_1 tear-check is disabled. */
 static uint32_t fuxiDpu9FrameCounter(void *ctx) {
     auto *st = static_cast<const FuxiDpu9State *>(ctx);
-    if (!st || !st->started || !st->io.rdMdp) return 0u;
-    return st->io.rdMdp(st->io.cookie, QCOM_DPU9_INTF1_BASE + QCOM_DPU9_INTF_TEAR_INT_COUNT);
+    if (!st || !__atomic_load_n(&st->started, __ATOMIC_ACQUIRE) || !st->io.rdMdp) return 0u;
+    if ((st->io.rdMdp(st->io.cookie, QCOM_DPU9_INTF1_BASE + QCOM_DPU9_INTF_TEAR_CHECK_EN) & 1u) == 0u) {
+        return 0u;
+    }
+    const uint32_t raw = st->io.rdMdp(st->io.cookie, QCOM_DPU9_INTF1_BASE + QCOM_DPU9_INTF_TEAR_INT_COUNT);
+    return ((raw >> QCOM_DPU9_TEAR_FRAME_COUNT_SHIFT) & QCOM_DPU9_TEAR_FRAME_COUNT_MASK) | 0x10000u;
 }
 
 /* Strictly locked 120 Hz: reject every non-120 Hz refresh rate request. */
