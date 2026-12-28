@@ -212,6 +212,7 @@ struct Vig0QosSnapshot {
     uint32_t qosCtrl;
     uint32_t creq0;
     uint32_t creq1;
+    uint32_t sysCache;
     uint32_t cdpCntl;
     uint32_t clkCtrl;
     uint32_t opModeBase;
@@ -428,7 +429,7 @@ static void initPipeFromVig0Qos(FuxiDpu9State &st, unsigned pipe) {
     if (st.vig0Qos.qosCtrl)   st.io.wrMdp(st.io.cookie, base + kSsppQosCtrl, st.vig0Qos.qosCtrl);
     if (st.vig0Qos.creq0)     st.io.wrMdp(st.io.cookie, base + kSsppCreqLut0, st.vig0Qos.creq0);
     if (st.vig0Qos.creq1)     st.io.wrMdp(st.io.cookie, base + kSsppCreqLut1, st.vig0Qos.creq1);
-    st.io.wrMdp(st.io.cookie, base + kSsppSysCache, 0u);
+    st.io.wrMdp(st.io.cookie, base + kSsppSysCache, st.vig0Qos.sysCache);
     if (st.vig0Qos.cdpCntl)   st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppCdpCntl, st.vig0Qos.cdpCntl);
     st.io.wrMdp(st.io.cookie, base + kSsppMultirectOp, 0u);
     if (st.vig0Qos.clkCtrl)   st.io.wrMdp(st.io.cookie, base + kSsppClkCtrl, st.vig0Qos.clkCtrl);
@@ -891,6 +892,7 @@ static bool fuxiDpu9Start(void *ctx, uint32_t width, uint32_t height, uint32_t h
     st->vig0Qos.qosCtrl    = st->io.rdMdp(st->io.cookie, vig0 + kSsppQosCtrl);
     st->vig0Qos.creq0      = st->io.rdMdp(st->io.cookie, vig0 + kSsppCreqLut0);
     st->vig0Qos.creq1      = st->io.rdMdp(st->io.cookie, vig0 + kSsppCreqLut1);
+    st->vig0Qos.sysCache   = st->io.rdMdp(st->io.cookie, vig0 + kSsppSysCache);
     st->vig0Qos.cdpCntl    = st->io.rdMdp(st->io.cookie, vig0 + sm8550_dpu9::kSsppCdpCntl);
     st->vig0Qos.clkCtrl    = st->io.rdMdp(st->io.cookie, vig0 + kSsppClkCtrl);
     st->vig0Qos.opModeBase = st->io.rdMdp(st->io.cookie, vig0 + sm8550_dpu9::kSsppSrcOpMode) &
