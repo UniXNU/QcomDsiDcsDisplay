@@ -547,10 +547,13 @@ class QcomDsiBacklight : public IOService {
         setDataProp("LmaxProduct", &lMaxQ16, sizeof(lMaxQ16));
         setDataProp("user-accessible-max-nits", &userMaxQ16, sizeof(userMaxQ16));
         /* The panel's EDR range. The DPU 9.0 pipes output SDR and apply neither a surface's EDR factor nor per-layer EDR compensation, so
-         * it is declared only with backlight-edr=1; CoreAnimation tone maps HDR layers to SDR otherwise. */
+         * the headroom is 1.0 (Q16.16) and CoreAnimation tone maps HDR layers to SDR. BrightnessControl assumes 2.0 when the property is
+         * missing. backlight-edr=1 declares the panel's peak and leaves the headroom to that default. */
+        const int32_t noHeadroomQ16 = 0x10000;
         uint32_t edr = 0u;
         PE_parse_boot_argn("backlight-edr", &edr, sizeof(edr));
         if (edr) setDataProp("edr-max-nits", &lMaxQ16, sizeof(lMaxQ16));
+        else setDataProp("EDRPotentialHeadroom", &noHeadroomQ16, sizeof(noHeadroomQ16));
 
         /* Hardware metadata, AAB 3-segment curve anchors (u32), and Aurora parameters (u32 / IEEE-754 f32). */
         const struct { const char *key; uint32_t val; } u32Props[] = {
