@@ -546,7 +546,11 @@ class QcomDsiBacklight : public IOService {
         setDataProp("LmidProduct", &lMidQ16, sizeof(lMidQ16));
         setDataProp("LmaxProduct", &lMaxQ16, sizeof(lMaxQ16));
         setDataProp("user-accessible-max-nits", &userMaxQ16, sizeof(userMaxQ16));
-        setDataProp("edr-max-nits", &lMaxQ16, sizeof(lMaxQ16));
+        /* The panel's EDR range. The DPU 9.0 pipes output SDR and apply neither a surface's EDR factor nor per-layer EDR compensation, so
+         * it is declared only with backlight-edr=1; CoreAnimation tone maps HDR layers to SDR otherwise. */
+        uint32_t edr = 0u;
+        PE_parse_boot_argn("backlight-edr", &edr, sizeof(edr));
+        if (edr) setDataProp("edr-max-nits", &lMaxQ16, sizeof(lMaxQ16));
 
         /* Hardware metadata, AAB 3-segment curve anchors (u32), and Aurora parameters (u32 / IEEE-754 f32). */
         const struct { const char *key; uint32_t val; } u32Props[] = {
