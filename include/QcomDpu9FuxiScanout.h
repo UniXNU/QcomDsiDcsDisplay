@@ -284,6 +284,9 @@ const struct NativeDpuBackendOps *qcom_dpu9_fuxi_backend_ops(void);
 extern volatile int32_t native_dpu9_stats[8];
 extern volatile uint32_t native_dpu9_ubwc_diag[10];
 extern volatile int32_t native_dpu9_ubwc_mode;
+/* Frames started, frames sent, starts left to the interrupt, starts after a timeout, 1 with autorefresh off. */
+extern volatile uint32_t native_dpu9_tx[5];
+void qcom_dpu9_fuxi_set_autorefresh(bool on);
 
 bool native_dpu_ubwc_ready(void);
 bool native_adreno_dpu_ubwc_ready(void);

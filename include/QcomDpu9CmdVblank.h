@@ -63,6 +63,12 @@ extern "C" {
 #define QCOM_DPU9_INTF1_TEAR_INTR_STAT  0x35804u
 #define QCOM_DPU9_INTF1_TEAR_INTR_CLR   0x35808u
 
+/* MDP_SSPP_TOP0_INTR (Linux dpu_hwio.h INTR_EN/STATUS/CLEAR); bit 8 is PINGPONG_0 done (dpu_9_0_sm8550.h). */
+#define QCOM_DPU9_MDP_INTR_EN           0x010u
+#define QCOM_DPU9_MDP_INTR_STATUS       0x014u
+#define QCOM_DPU9_MDP_INTR_CLEAR        0x018u
+#define QCOM_DPU9_MDP_INTR_PP0_DONE     (1u << 8)
+
 #define QCOM_DPU9_TEAR_IRQ_TE           (1u << 0)
 #define QCOM_DPU9_TEAR_IRQ_WR_PTR       (1u << 1)
 #define QCOM_DPU9_TEAR_IRQ_RD_PTR       (1u << 2)
@@ -120,6 +126,8 @@ typedef struct {
     volatile uint64_t max_age_abs;
     qcom_dpu9_vblank_cb_t cb;
     void *cb_ctx;
+    qcom_dpu9_vblank_cb_t pp_done;  /* called when PINGPONG_0 has sent a whole frame to the panel */
+    void *pp_done_ctx;
 } qcom_dpu9_cmd_vblank_t;
 
 /* Compute SM8550 DPU 9.0 INTF_1 CMD-mode TE registers locked strictly to 120 Hz. */
@@ -143,6 +151,8 @@ void qcom_dpu9_cmd_vblank_arm(qcom_dpu9_cmd_vblank_t *vb, bool enable);
 void qcom_dpu9_cmd_vblank_suspend(qcom_dpu9_cmd_vblank_t *vb);
 void qcom_dpu9_cmd_vblank_suspend_te(qcom_dpu9_cmd_vblank_t *vb, bool reset_te);
 void qcom_dpu9_cmd_vblank_resume(qcom_dpu9_cmd_vblank_t *vb);
+/* Unmask the PINGPONG_0 done interrupt with a handler, or mask it (NULL). */
+bool qcom_dpu9_cmd_pp_done(qcom_dpu9_cmd_vblank_t *vb, qcom_dpu9_vblank_cb_t cb, void *ctx);
 uint64_t qcom_dpu9_cmd_vblank_last_abs(const qcom_dpu9_cmd_vblank_t *vb);
 void qcom_dpu9_cmd_vblank_set_max_age(qcom_dpu9_cmd_vblank_t *vb, uint64_t max_age_abs);
 uint64_t qcom_dpu9_cmd_vblank_irq_count(const qcom_dpu9_cmd_vblank_t *vb);
@@ -154,6 +164,7 @@ void qcom_dpu9_cmd_vblank_isr(void *ctx);
 void qcom_dpu9_cmd_vblank_probe(void);
 void qcom_dpu9_cmd_vblank_kernel_suspend(bool reset_te);
 void qcom_dpu9_cmd_vblank_kernel_resume(void);
+bool qcom_dpu9_cmd_kernel_pp_done(qcom_dpu9_vblank_cb_t cb, void *ctx);
 uint64_t qcom_dpu9_cmd_vblank_kernel_irq_count(void);
 int sheng_dpu_vblank_register(void (*cb)(void *), void *ctx);
 void sheng_dpu_vblank_arm(bool enable);

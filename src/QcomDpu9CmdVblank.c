@@ -193,6 +193,22 @@ void qcom_dpu9_cmd_vblank_resume(qcom_dpu9_cmd_vblank_t *vb)
     }
 }
 
+bool qcom_dpu9_cmd_pp_done(qcom_dpu9_cmd_vblank_t *vb, qcom_dpu9_vblank_cb_t cb, void *ctx)
+{
+    if (!vb || !vb->enabled) {
+        return false;
+    }
+    const uint32_t en = vb_rd_mdp(vb, QCOM_DPU9_MDP_INTR_EN) & ~QCOM_DPU9_MDP_INTR_PP0_DONE;
+    vb_wr_mdp(vb, QCOM_DPU9_MDP_INTR_EN, en);
+    if (cb) {
+        __atomic_store_n(&vb->pp_done_ctx, ctx, __ATOMIC_RELEASE);
+        __atomic_store_n(&vb->pp_done, cb, __ATOMIC_RELEASE);
+        vb_wr_mdp(vb, QCOM_DPU9_MDP_INTR_CLEAR, QCOM_DPU9_MDP_INTR_PP0_DONE);
+        vb_wr_mdp(vb, QCOM_DPU9_MDP_INTR_EN, en | QCOM_DPU9_MDP_INTR_PP0_DONE);
+    }
+    return true;
+}
+
 uint64_t qcom_dpu9_cmd_vblank_last_abs(const qcom_dpu9_cmd_vblank_t *vb)
 {
     if (!vb) {
@@ -235,13 +251,24 @@ uint64_t qcom_dpu9_cmd_vblank_irq_count(const qcom_dpu9_cmd_vblank_t *vb)
 void qcom_dpu9_cmd_vblank_isr(void *ctx)
 {
     qcom_dpu9_cmd_vblank_t *vb = (qcom_dpu9_cmd_vblank_t *)ctx;
-    if (!vb || !vb->enabled ||
-        __atomic_load_n(&vb->faulted, __ATOMIC_ACQUIRE) != 0u ||
+    if (!vb || !vb->enabled) {
+        return;
+    }
+    const uint32_t mdss_st = vb_rd_mdss(vb, QCOM_DPU9_MDSS_HW_INTR_STATUS);
+    qcom_dpu9_vblank_cb_t pp_done = __atomic_load_n(&vb->pp_done, __ATOMIC_ACQUIRE);
+    bool sent = false;
+    if (pp_done && (mdss_st & QCOM_DPU9_MDSS_INTR_MDP) != 0u &&
+        (vb_rd_mdp(vb, QCOM_DPU9_MDP_INTR_STATUS) & vb_rd_mdp(vb, QCOM_DPU9_MDP_INTR_EN) &
+         QCOM_DPU9_MDP_INTR_PP0_DONE) != 0u) {
+        vb_wr_mdp(vb, QCOM_DPU9_MDP_INTR_CLEAR, QCOM_DPU9_MDP_INTR_PP0_DONE);
+        pp_done(__atomic_load_n(&vb->pp_done_ctx, __ATOMIC_ACQUIRE));
+        sent = true;
+    }
+    if (__atomic_load_n(&vb->faulted, __ATOMIC_ACQUIRE) != 0u ||
         __atomic_load_n(&vb->suspended, __ATOMIC_ACQUIRE) != 0u) {
         return;
     }
 
-    const uint32_t mdss_st = vb_rd_mdss(vb, QCOM_DPU9_MDSS_HW_INTR_STATUS);
     if ((mdss_st & QCOM_DPU9_MDSS_INTR_MDP) == 0u) {
         if (__atomic_fetch_add(&vb->spurious, 1u, __ATOMIC_RELAXED) > QCOM_DPU9_VBLANK_MAX_SPURIOUS) {
             __atomic_store_n(&vb->faulted, 1u, __ATOMIC_RELEASE);
@@ -262,6 +289,9 @@ void qcom_dpu9_cmd_vblank_isr(void *ctx)
         if (cb) {
             cb(cb_ctx);
         }
+        return;
+    }
+    if (sent) {
         return;
     }
 
@@ -452,6 +482,12 @@ void qcom_dpu9_cmd_vblank_kernel_resume(void)
         IOLog("qcom-dpu9-vblank: INTF_1 CMD-mode 120 Hz TE reprogrammed on wake (vsync_cnt=%u)\n",
               k->vb.te.vsync_count);
     }
+}
+
+bool qcom_dpu9_cmd_kernel_pp_done(qcom_dpu9_vblank_cb_t cb, void *ctx)
+{
+    qcom_dpu9_kernel_vblank_t *k = __atomic_load_n(&g_kernel_vb, __ATOMIC_ACQUIRE);
+    return k && qcom_dpu9_cmd_pp_done(&k->vb, cb, ctx);
 }
 
 uint64_t qcom_dpu9_cmd_vblank_kernel_irq_count(void)
