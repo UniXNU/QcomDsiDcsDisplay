@@ -735,12 +735,12 @@ static void startTx(FuxiDpu9State &st) {
     st.io.barrier(st.io.cookie);
     st.io.wrMdp(st.io.cookie, ctl + sm8550_dpu9::kCtlStart, 1u);
     st.io.barrier(st.io.cookie);
-    ++native_dpu9_tx[0];
+    native_dpu9_tx[0] = native_dpu9_tx[0] + 1u;
 }
 
 static void txDone(void *ctx) {
     auto &st = *static_cast<FuxiDpu9State *>(ctx);
-    ++native_dpu9_tx[1];
+    native_dpu9_tx[1] = native_dpu9_tx[1] + 1u;
     uint32_t s = kTxBusy;
     if (__atomic_compare_exchange_n(&st.txState, &s, kTxIdle, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) || s != kTxBusyNext) return;
     startTx(st);
@@ -799,12 +799,12 @@ static void kickoffCtl0(FuxiDpu9State &st, uint32_t flushMask) {
                          __ATOMIC_RELEASE);
         if (__atomic_load_n(&st.txState, __ATOMIC_ACQUIRE) != kTxIdle && st.txTimeoutAbs && st.io.nowAbs &&
             st.io.nowAbs(st.io.cookie) - __atomic_load_n(&st.txStartAbs, __ATOMIC_RELAXED) > st.txTimeoutAbs) {
-            ++native_dpu9_tx[3];
+            native_dpu9_tx[3] = native_dpu9_tx[3] + 1u;
             __atomic_store_n(&st.txState, kTxIdle, __ATOMIC_RELEASE);
         }
         uint32_t s = kTxBusy;
         if (__atomic_compare_exchange_n(&st.txState, &s, kTxBusyNext, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-            ++native_dpu9_tx[2];
+            native_dpu9_tx[2] = native_dpu9_tx[2] + 1u;
         } else if (s == kTxIdle) {
             __atomic_store_n(&st.txState, kTxBusy, __ATOMIC_RELEASE);
             startTx(st);
