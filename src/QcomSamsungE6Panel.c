@@ -304,7 +304,109 @@ int qcom_e6_standby_wake(qcom_samsung_e6_panel_t *panel)
     if (panel->last_dbv >= QCOM_E6_BL_MIN_DBV) {
         (void)qcom_e6_set_dbv(panel, panel->last_dbv);
     }
+    panel->lhbm_active = false;
+    panel->lhbm_mode = QCOM_E6_LHBM_OFF;
     panel->wake_count += 1u;
+    return QCOM_DSI_OK;
+}
+
+/* Official Xiaomi 13 (fuxi) Samsung E6 dsi_m3_38_0c_0a_dsc_cmd LHBM / FOD spotlight DCS payloads. */
+static const uint8_t k_e6_lhbm_b0_92[]       = {0xB0u, 0x03u, 0x87u, 0x92u};
+static const uint8_t k_e6_lhbm_92_cfg[]      = {
+    0x92u, 0x02u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x19u,
+    0xA7u, 0xE4u, 0x29u, 0xE8u, 0xE8u, 0x21u, 0xC8u, 0x66u, 0x60u
+};
+static const uint8_t k_e6_lhbm_b0_98_b4[]    = {0xB0u, 0x02u, 0xB4u, 0x98u};
+static const uint8_t k_e6_lhbm_98_zero[]     = {0x98u, 0x00u, 0x00u};
+static const uint8_t k_e6_lhbm_ctrl_on[]     = {QCOM_DCS_WRITE_CTRL_DISPLAY, QCOM_E6_CTRL_LHBM_ON};
+static const uint8_t k_e6_lhbm_ctrl_off[]    = {QCOM_DCS_WRITE_CTRL_DISPLAY, QCOM_E6_CTRL_DIMMING_OFF};
+static const uint8_t k_e6_lhbm_ctrl_dim[]    = {QCOM_DCS_WRITE_CTRL_DISPLAY, QCOM_E6_CTRL_DIMMING_ON};
+static const uint8_t k_e6_fod_hbm_dbv[]      = {QCOM_DCS_SET_DISPLAY_BRIGHTNESS, 0x0Fu, 0xFFu};
+
+int qcom_e6_set_lhbm(qcom_samsung_e6_panel_t *panel, uint32_t mode)
+{
+    if (!panel || !panel->dma) {
+        return QCOM_DSI_ERR_INVALID_ARG;
+    }
+    if (mode > QCOM_E6_LHBM_HBM_FOD) {
+        return QCOM_DSI_ERR_INVALID_ARG;
+    }
+    if (!panel->awake) {
+        return QCOM_DSI_ERR_NOT_MAPPED;
+    }
+
+    if (mode == QCOM_E6_LHBM_OFF) {
+        const uint32_t restore_dbv = panel->lhbm_active && panel->pre_lhbm_dbv >= QCOM_E6_BL_MIN_DBV
+            ? panel->pre_lhbm_dbv : panel->last_dbv;
+        uint8_t dbv_cmd[3] = {
+            QCOM_DCS_SET_DISPLAY_BRIGHTNESS,
+            (uint8_t)((restore_dbv >> 8) & 0x0Fu),
+            (uint8_t)(restore_dbv & 0xFFu),
+        };
+        const uint8_t *ctrl = panel->dimming_enabled ? k_e6_lhbm_ctrl_dim : k_e6_lhbm_ctrl_off;
+        const qcom_dsi_dcs_cmd_t seq[5] = {
+            {QCOM_MIPI_DSI_DCS_LONG_WRITE,        3u, k_e6_unlock_l2, 0u},
+            {QCOM_MIPI_DSI_DCS_SHORT_WRITE_PARAM, 2u, ctrl,           0u},
+            {QCOM_MIPI_DSI_DCS_LONG_WRITE,        3u, dbv_cmd,        0u},
+            {QCOM_MIPI_DSI_DCS_SHORT_WRITE_PARAM, 2u, k_e6_update,    0u},
+            {QCOM_MIPI_DSI_DCS_LONG_WRITE,        3u, k_e6_lock_l2,   0u},
+        };
+        const int rc = qcom_dsi_cmd_dma_tx_batch(panel->dma, seq, 5u, QCOM_DSI_TX_HS);
+        if (rc != QCOM_DSI_OK) {
+            return rc;
+        }
+        panel->lhbm_active = false;
+        panel->lhbm_mode = QCOM_E6_LHBM_OFF;
+        panel->last_dbv = restore_dbv;
+        panel->lhbm_writes += 1u;
+        return QCOM_DSI_OK;
+    }
+
+    if (!panel->lhbm_active) {
+        panel->pre_lhbm_dbv = panel->last_dbv;
+    }
+
+    if (mode == QCOM_E6_LHBM_HBM_FOD) {
+        const qcom_dsi_dcs_cmd_t seq[4] = {
+            {QCOM_MIPI_DSI_DCS_LONG_WRITE,        3u, k_e6_unlock_l2,  0u},
+            {QCOM_MIPI_DSI_DCS_LONG_WRITE,        3u, k_e6_fod_hbm_dbv, 0u},
+            {QCOM_MIPI_DSI_DCS_SHORT_WRITE_PARAM, 2u, k_e6_update,     0u},
+            {QCOM_MIPI_DSI_DCS_LONG_WRITE,        3u, k_e6_lock_l2,    0u},
+        };
+        const int rc = qcom_dsi_cmd_dma_tx_batch(panel->dma, seq, 4u, QCOM_DSI_TX_HS);
+        if (rc != QCOM_DSI_OK) {
+            return rc;
+        }
+    } else {
+        /* Local HBM white-1000nit (mode=1) or green-500nit (mode=2): program Samsung E6
+         * local-HBM spotlight registers (0x92/0x98) and assert CTRL_DISPLAY 0x53=0x30. */
+        const uint32_t target_dbv = (mode == QCOM_E6_LHBM_WHITE_1000NIT)
+            ? QCOM_E6_BL_HBM_MAX_DBV : QCOM_E6_BL_NORMAL_MAX_DBV;
+        uint8_t dbv_cmd[3] = {
+            QCOM_DCS_SET_DISPLAY_BRIGHTNESS,
+            (uint8_t)((target_dbv >> 8) & 0x0Fu),
+            (uint8_t)(target_dbv & 0xFFu),
+        };
+        const qcom_dsi_dcs_cmd_t seq[9] = {
+            {QCOM_MIPI_DSI_DCS_LONG_WRITE,        3u,  k_e6_unlock_l2,    0u},
+            {QCOM_MIPI_DSI_DCS_LONG_WRITE,        4u,  k_e6_lhbm_b0_92,   0u},
+            {QCOM_MIPI_DSI_DCS_LONG_WRITE,        17u, k_e6_lhbm_92_cfg,  0u},
+            {QCOM_MIPI_DSI_DCS_LONG_WRITE,        4u,  k_e6_lhbm_b0_98_b4, 0u},
+            {QCOM_MIPI_DSI_DCS_LONG_WRITE,        3u,  k_e6_lhbm_98_zero, 0u},
+            {QCOM_MIPI_DSI_DCS_SHORT_WRITE_PARAM, 2u,  k_e6_lhbm_ctrl_on, 0u},
+            {QCOM_MIPI_DSI_DCS_LONG_WRITE,        3u,  dbv_cmd,           0u},
+            {QCOM_MIPI_DSI_DCS_SHORT_WRITE_PARAM, 2u,  k_e6_update,       0u},
+            {QCOM_MIPI_DSI_DCS_LONG_WRITE,        3u,  k_e6_lock_l2,      0u},
+        };
+        const int rc = qcom_dsi_cmd_dma_tx_batch(panel->dma, seq, 9u, QCOM_DSI_TX_HS);
+        if (rc != QCOM_DSI_OK) {
+            return rc;
+        }
+    }
+
+    panel->lhbm_active = true;
+    panel->lhbm_mode = mode;
+    panel->lhbm_writes += 1u;
     return QCOM_DSI_OK;
 }
 

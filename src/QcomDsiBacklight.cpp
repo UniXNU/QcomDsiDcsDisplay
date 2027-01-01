@@ -972,6 +972,19 @@ extern "C" int32_t qcom_dsi_backlight_set_nits(int32_t nits_q16) {
     return kIOReturnSuccess;
 }
 
+extern "C" int32_t qcom_dsi_backlight_set_lhbm(uint32_t mode) {
+    if (mode > QCOM_E6_LHBM_HBM_FOD) return kIOReturnBadArgument;
+    qcom_samsung_e6_panel_t *panel = qcom_e6_kernel_panel();
+    if (!panel) return kIOReturnNotReady;
+    const int rc = qcom_e6_set_lhbm(panel, mode);
+    return (rc == QCOM_DSI_OK) ? kIOReturnSuccess : kIOReturnError;
+}
+
+extern "C" uint32_t qcom_dsi_backlight_get_lhbm(void) {
+    qcom_samsung_e6_panel_t *panel = qcom_e6_kernel_panel();
+    return panel ? panel->lhbm_mode : QCOM_E6_LHBM_OFF;
+}
+
 extern "C" void sheng_backlight_policy_refresh(void) {
     if (QcomDsiBacklight *bl = __atomic_load_n(&QcomDsiBacklight::gInstance, __ATOMIC_ACQUIRE)) {
         bl->refreshPolicy();

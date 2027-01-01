@@ -66,9 +66,16 @@ extern "C" {
 #define QCOM_DCS_SET_DISPLAY_BRIGHTNESS 0x51u
 #define QCOM_DCS_WRITE_CTRL_DISPLAY     0x53u
 
-/* Samsung E6 CTRL_DISPLAY (0x53) smooth dimming values (MiCode m3_panel_common.dtsi). */
+/* Samsung E6 CTRL_DISPLAY (0x53) smooth dimming & LHBM values (MiCode m3_panel_common.dtsi). */
 #define QCOM_E6_CTRL_DIMMING_ON         0x28u
 #define QCOM_E6_CTRL_DIMMING_OFF        0x20u
+#define QCOM_E6_CTRL_LHBM_ON            0x30u
+
+/* Samsung E6 optical FOD Local High Brightness Mode (LHBM) spotlight modes (fuxi dsi_m3_38_0c_0a_dsc_cmd). */
+#define QCOM_E6_LHBM_OFF                0u
+#define QCOM_E6_LHBM_WHITE_1000NIT      1u
+#define QCOM_E6_LHBM_GREEN_500NIT       2u
+#define QCOM_E6_LHBM_HBM_FOD            3u
 
 /* Exact 8-command 120 Hz switch sequence + TE ON (9 commands total), and 8-command off sequence. */
 #define QCOM_E6_120HZ_SWITCH_CMD_COUNT  8u
@@ -88,6 +95,10 @@ typedef struct {
     uint32_t wake_count;
     uint32_t brightness_writes;
     uint32_t dimming_writes;
+    bool lhbm_active;
+    uint32_t lhbm_mode;
+    uint32_t pre_lhbm_dbv;
+    uint32_t lhbm_writes;
 } qcom_samsung_e6_panel_t;
 
 void qcom_e6_panel_init(qcom_samsung_e6_panel_t *panel, qcom_dsi_cmd_dma_t *dma, uint32_t max_dbv);
@@ -121,6 +132,9 @@ int qcom_e6_standby_sleep(qcom_samsung_e6_panel_t *panel, bool enter_sleep_in);
 
 /* CMD-mode standby wake: [11 00 Sleep Out] + 29 00 (Display On) + 120 Hz lock + dimming/DBV restore. */
 int qcom_e6_standby_wake(qcom_samsung_e6_panel_t *panel);
+
+/* Controls Samsung E6 optical fingerprint (FOD) LHBM spotlight (0=off, 1=white-1000nit, 2=green-500nit, 3=hbm-fod). */
+int qcom_e6_set_lhbm(qcom_samsung_e6_panel_t *panel, uint32_t mode);
 
 #if defined(KERNEL) || defined(XNU_KERNEL_PRIVATE)
 /* Unified kernel-wide Samsung E6 panel instance shared between DPU scanout and backlight. */
