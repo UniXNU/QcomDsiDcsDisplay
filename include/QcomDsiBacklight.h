@@ -106,6 +106,8 @@ void qcom_dsi_backlight_display_power(bool on);
 void qcom_dsi_backlight_probe(void);
 int32_t qcom_dsi_backlight_set_level(int32_t level_q16);
 int32_t qcom_dsi_backlight_set_nits(int32_t nits_q16);
+int32_t qcom_dsi_backlight_set_lhbm(uint32_t mode);
+uint32_t qcom_dsi_backlight_get_lhbm(void);
 void sheng_backlight_policy_refresh(void);
 #endif
 
